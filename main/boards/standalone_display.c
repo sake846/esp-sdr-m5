@@ -12,7 +12,7 @@
 #include "esp_heap_caps.h"
 #include "esp_sleep.h"
 #include "esp_timer.h"
-#if CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206 || CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
 #include "nvs.h"
 #endif
 #include <stdio.h>
@@ -26,6 +26,14 @@
 #endif
 #define COLOR_SRDECK_YELLOW_GREEN 0xb726
 #define PIN(n) (UINT64_C(1) << (n))
+
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206 || CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
+enum {
+    WATCH_TOUCH = 1, WATCH_TOUCH_LEFT = 4, WATCH_TOUCH_CENTER = 8,
+    WATCH_TOUCH_RIGHT = 16, WATCH_TOUCH_TOP_LEFT = 32, WATCH_TOUCH_TOP_RIGHT = 64,
+    WATCH_SWIPE_LEFT = 128, WATCH_SWIPE_RIGHT = 256,
+};
+#endif
 
 #if CONFIG_ESP_SDR_M5STACK_CARDPUTER || CONFIG_ESP_SDR_M5STACK_CARDPUTER_ADV
 enum {
@@ -69,7 +77,7 @@ static unsigned waterfall_head, waterfall_count, waterfall_mhz, waterfall_span, 
 static unsigned waterfall_frame;
 static bool waterfall_tuned;
 static spectrum_noise_floor_t noise_floor_avg;
-#if CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206 || CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
 static bool watch_clock_mode, watch_clock_visible;
 static bool watch_clock_sampled, watch_clock_drawn, watch_clock_time_valid;
 static bool watch_clock_editor, watch_clock_edit_error;
@@ -129,7 +137,7 @@ static void adv_keyboard_init(void) {
 
 #include "standalone_display_font.h"
 
-#if CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206 || CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
 static const char *const watch_weekday_names[] = {"SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"};
 static const char *const watch_date_format_names[] = {"Y-M-D", "M/D/Y", "D/M/Y"};
 
@@ -141,6 +149,33 @@ static void watch_format_date(char *date, size_t size, unsigned format, unsigned
     case 1: snprintf(date, size, "%02u/%02u/%04u%s%s", month, day, year, space, suffix); break;
     case 2: snprintf(date, size, "%02u/%02u/%04u%s%s", day, month, year, space, suffix); break;
     default: snprintf(date, size, "%04u-%02u-%02u%s%s", year, month, day, space, suffix); break;
+    }
+}
+
+static unsigned watch_text_width(const char *text, const GFXfont *font, unsigned scale) {
+    return m5stack_text_width(text, font) * scale;
+}
+
+static void watch_text_row(unsigned y, int left, int baseline, const char *text,
+                           const GFXfont *font, uint16_t color, unsigned scale) {
+    for (; *text; text++) {
+        if (*text < font->first || *text > font->last) continue;
+        const GFXglyph *glyph = &font->glyph[*text - font->first];
+        int top = baseline + glyph->yOffset * (int)scale;
+        int offset_y = (int)y - top;
+        if (offset_y >= 0 && offset_y < glyph->height * (int)scale) {
+            unsigned source_y = (unsigned)offset_y / scale;
+            for (unsigned x = 0; x < glyph->width; x++) {
+                unsigned bit = source_y * glyph->width + x;
+                if (!(font->bitmap[glyph->bitmapOffset + bit / 8] & (0x80u >> (bit % 8)))) continue;
+                for (unsigned dx = 0; dx < scale; dx++) {
+                    int target_x = left + glyph->xOffset * (int)scale + (int)(x * scale + dx);
+                    if (target_x >= 0 && target_x < SCREEN_WIDTH)
+                        row[target_x] = __builtin_bswap16(color);
+                }
+            }
+        }
+        left += glyph->xAdvance * (int)scale;
     }
 }
 
@@ -214,7 +249,7 @@ static void watch_edit_adjust(int direction) {
 }
 
 static void watch_edit_begin(void) {
-    if (!standalone_device_lilygo_ats_mini_watch_read_datetime(
+    if (!standalone_display_backend_watch_read_datetime(
             &watch_edit_year, &watch_edit_month, &watch_edit_day,
             &watch_edit_hour, &watch_edit_minute, &watch_edit_second, NULL)) {
         watch_edit_year = 2000;
@@ -235,6 +270,16 @@ static void watch_edit_begin(void) {
 
 static void draw_global_tune_hints(unsigned y) {
     const char *hints[] = {"TUNE-", "MENU", "TUNE+"};
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
+    if (y < SCREEN_HEIGHT - 38) return;
+    const int centers[] = {SCREEN_WIDTH * 23 / 100, SCREEN_WIDTH / 2,
+                           SCREEN_WIDTH * 77 / 100};
+    const int wave_baseline = SCREEN_HEIGHT - 28;
+    for (unsigned i = 0; i < 3; i++)
+        m5stack_text_row(y, centers[i] - m5stack_text_width(hints[i], &DejaVu9) / 2,
+                         wave_baseline, hints[i], &DejaVu9, COLOR_SRDECK_YELLOW_GREEN, 0);
+    return;
+#endif
     if (SCREEN_WIDTH < 100) {
         if (y < SCREEN_HEIGHT - 21) return;
         m5stack_text_row(y, 20 - m5stack_text_width(hints[0], &DejaVu9) / 2,
@@ -254,7 +299,7 @@ static void draw_global_tune_hints(unsigned y) {
     }
 }
 
-#if CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206 || CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
 static void draw_watch_editor(void) {
     if (watch_clock_drawn) return;
     watch_clock_drawn = true;
@@ -267,12 +312,31 @@ static void draw_watch_editor(void) {
     watch_format_date(date, sizeof(date), watch_edit_date_format,
                       watch_edit_year, watch_edit_month, watch_edit_day, NULL);
     snprintf(time, sizeof(time), "%02u:%02u:%02u", watch_edit_hour, watch_edit_minute, watch_edit_second);
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
+    const unsigned title_y = 176, date_y = 236, time_y = 285, selected_y = 344, error_y = 373, action_y = 477;
+    const unsigned font_scale = 2;
+    const int left_center = SCREEN_WIDTH / 4, center = SCREEN_WIDTH / 2, right_center = SCREEN_WIDTH * 3 / 4;
+#else
+    const unsigned title_y = 65, date_y = 103, time_y = 136, selected_y = 171, error_y = 194, action_y = 228;
+    const unsigned font_scale = 1;
+    const int left_center = 40, center = 120, right_center = 200;
+#endif
     if (watch_edit_field == 6)
         snprintf(selected, sizeof(selected), "FORMAT %s", watch_date_format_names[watch_edit_date_format]);
     else
         snprintf(selected, sizeof(selected), "EDIT %s", fields[watch_edit_field]);
     for (unsigned y = 0; y < SCREEN_HEIGHT; y++) {
         memset(row, 0, sizeof(row));
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
+        if (y < 90) {
+            const int side_margin = SCREEN_WIDTH / 8;
+            watch_text_row(y, side_margin, 68, "CANCEL", &DejaVu9, 0xf800, font_scale);
+            watch_text_row(y, (SCREEN_WIDTH - watch_text_width(battery_text, &DejaVu9, font_scale)) / 2,
+                           28, battery_text, &DejaVu9, 0xffff, font_scale);
+            watch_text_row(y, SCREEN_WIDTH - side_margin - watch_text_width("SAVE", &DejaVu9, font_scale),
+                           68, "SAVE", &DejaVu9, 0x07e0, font_scale);
+        }
+#else
         if (y < 36) {
             m5stack_text_row(y, 8, 27, "CANCEL", &DejaVu9, 0xf800, 0);
             m5stack_text_row(y, SCREEN_WIDTH - 8 - m5stack_text_width(battery_text, &DejaVu9), 13,
@@ -280,20 +344,24 @@ static void draw_watch_editor(void) {
             m5stack_text_row(y, SCREEN_WIDTH - 8 - m5stack_text_width("SAVE", &DejaVu9), 33,
                              "SAVE", &DejaVu9, 0x07e0, 0);
         }
-        m5stack_text_row(y, (SCREEN_WIDTH - m5stack_text_width("SET DATE/TIME", &DejaVu12)) / 2,
-                         65, "SET DATE/TIME", &DejaVu12, 0xffff, 0);
-        m5stack_text_row(y, (SCREEN_WIDTH - m5stack_text_width(date, &DejaVu12)) / 2,
-                         103, date, &DejaVu12, 0x07ff, 0);
-        m5stack_text_row(y, (SCREEN_WIDTH - m5stack_text_width(time, &DejaVu12)) / 2,
-                         136, time, &DejaVu12, 0x07ff, 0);
-        m5stack_text_row(y, (SCREEN_WIDTH - m5stack_text_width(selected, &DejaVu9)) / 2,
-                         171, selected, &DejaVu9, 0xffe0, 0);
+#endif
+        watch_text_row(y, (SCREEN_WIDTH - watch_text_width("SET DATE/TIME", &DejaVu12, font_scale)) / 2,
+                       title_y, "SET DATE/TIME", &DejaVu12, 0xffff, font_scale);
+        watch_text_row(y, (SCREEN_WIDTH - watch_text_width(date, &DejaVu12, font_scale)) / 2,
+                       date_y, date, &DejaVu12, 0x07ff, font_scale);
+        watch_text_row(y, (SCREEN_WIDTH - watch_text_width(time, &DejaVu12, font_scale)) / 2,
+                       time_y, time, &DejaVu12, 0x07ff, font_scale);
+        watch_text_row(y, (SCREEN_WIDTH - watch_text_width(selected, &DejaVu9, font_scale)) / 2,
+                       selected_y, selected, &DejaVu9, 0xffe0, font_scale);
         if (watch_clock_edit_error)
-            m5stack_text_row(y, (SCREEN_WIDTH - m5stack_text_width("RTC WRITE FAILED", &DejaVu9)) / 2,
-                             194, "RTC WRITE FAILED", &DejaVu9, 0xf800, 0);
-        m5stack_text_row(y, 40 - m5stack_text_width("-", &DejaVu12) / 2, 228, "-", &DejaVu12, 0xffff, 0);
-        m5stack_text_row(y, 120 - m5stack_text_width("NEXT", &DejaVu9) / 2, 228, "NEXT", &DejaVu9, 0xffff, 0);
-        m5stack_text_row(y, 200 - m5stack_text_width("+", &DejaVu12) / 2, 228, "+", &DejaVu12, 0xffff, 0);
+            watch_text_row(y, (SCREEN_WIDTH - watch_text_width("RTC WRITE FAILED", &DejaVu9, font_scale)) / 2,
+                           error_y, "RTC WRITE FAILED", &DejaVu9, 0xf800, font_scale);
+        watch_text_row(y, left_center - watch_text_width("-", &DejaVu12, font_scale) / 2,
+                       action_y, "-", &DejaVu12, 0xffff, font_scale);
+        watch_text_row(y, center - watch_text_width("NEXT", &DejaVu9, font_scale) / 2,
+                       action_y, "NEXT", &DejaVu9, 0xffff, font_scale);
+        watch_text_row(y, right_center - watch_text_width("+", &DejaVu12, font_scale) / 2,
+                       action_y, "+", &DejaVu12, 0xffff, font_scale);
         standalone_display_backend_row(y, row);
     }
     standalone_display_backend_flush();
@@ -306,7 +374,7 @@ static void draw_watch_clock(void) {
         return;
     }
     if (!watch_clock_sampled || watch_clock_sample_at != tick) {
-        watch_clock_time_valid = standalone_device_lilygo_ats_mini_watch_read_datetime(
+        watch_clock_time_valid = standalone_display_backend_watch_read_datetime(
             &watch_clock_year, &watch_clock_month, &watch_clock_day,
             &watch_clock_hour, &watch_clock_minute, &watch_clock_second, &watch_clock_weekday);
         watch_clock_sampled = true;
@@ -344,31 +412,59 @@ static void draw_watch_clock(void) {
     if (battery < 0 || battery > 100) snprintf(battery_text, sizeof(battery_text), "BAT --%%");
     else if (battery == 100) snprintf(battery_text, sizeof(battery_text), "BAT100%%");
     else snprintf(battery_text, sizeof(battery_text), "BAT %02u%%", (unsigned)battery);
-    const unsigned top = 88;
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
+    const unsigned font_scale = 2;
+    const unsigned digit_scale_num = 17, digit_scale_den = 10;
+    const int digit_origin_x = 0;
+    const unsigned top = 207, date_y = 166, action_y = 478, battery_y = 70;
+    const unsigned battery_right_margin = SCREEN_WIDTH / 8;
+    const int left_action_center = SCREEN_WIDTH / 4, right_action_center = SCREEN_WIDTH * 3 / 4;
+#else
+    const unsigned font_scale = 1;
+    const unsigned digit_scale_num = 1, digit_scale_den = 1;
+    const int digit_origin_x = 0;
+    const unsigned top = 88, date_y = 74, action_y = 228, battery_y = 20;
+    const unsigned battery_right_margin = 8;
+    const int left_action_center = 40, right_action_center = 200;
+#endif
     const uint16_t color = __builtin_bswap16(0x07ff);
     for (unsigned y = 0; y < SCREEN_HEIGHT; y++) {
         memset(row, 0, sizeof(row));
-        m5stack_text_row(y, SCREEN_WIDTH - 8 - m5stack_text_width(battery_text, &DejaVu9),
-                         20, battery_text, &DejaVu9, 0xffff, 0);
-        m5stack_text_row(y, (SCREEN_WIDTH - m5stack_text_width(date, &DejaVu18)) / 2,
-                         74, date, &DejaVu18, 0x07ff, 0);
-        if (y >= top && y < top + 60) {
+        watch_text_row(y, SCREEN_WIDTH - battery_right_margin - watch_text_width(battery_text, &DejaVu9, font_scale),
+                       battery_y, battery_text, &DejaVu9, 0xffff, font_scale);
+        watch_text_row(y, (SCREEN_WIDTH - watch_text_width(date, &DejaVu18, font_scale)) / 2,
+                       date_y, date, &DejaVu18, 0x07ff, font_scale);
+        if (y >= top && y < top + 60 * digit_scale_num / digit_scale_den) {
             unsigned y_offset = y - top;
             for (unsigned i = 0; i < 6; i++) {
                 for (unsigned j = 0; j < 7; j++) {
-                    if (!(segments[digits[i]] & (1u << j)) ||
-                        y_offset < segment_y0[j] || y_offset >= segment_y1[j]) continue;
-                    for (unsigned x = segment_x0[j]; x < segment_x1[j]; x++)
-                        row[digit_x[i] + x] = color;
+                    unsigned y0 = segment_y0[j] * digit_scale_num / digit_scale_den;
+                    unsigned y1 = segment_y1[j] * digit_scale_num / digit_scale_den;
+                    if (!(segments[digits[i]] & (1u << j)) || y_offset < y0 || y_offset >= y1) continue;
+                    unsigned x0 = segment_x0[j] * digit_scale_num / digit_scale_den;
+                    unsigned x1 = segment_x1[j] * digit_scale_num / digit_scale_den;
+                    unsigned x_base = (unsigned)(digit_origin_x + digit_x[i] * (int)digit_scale_num / (int)digit_scale_den);
+                    for (unsigned x = x0; x < x1; x++) row[x_base + x] = color;
                 }
             }
-            if ((y_offset >= 19 && y_offset < 24) || (y_offset >= 37 && y_offset < 42))
-                for (unsigned x = 80; x < 85; x++) row[x] = row[x + 75] = color;
+            unsigned colon_top0 = 19 * digit_scale_num / digit_scale_den;
+            unsigned colon_top1 = 24 * digit_scale_num / digit_scale_den;
+            unsigned colon_bottom0 = 37 * digit_scale_num / digit_scale_den;
+            unsigned colon_bottom1 = 42 * digit_scale_num / digit_scale_den;
+            if ((y_offset >= colon_top0 && y_offset < colon_top1) ||
+                (y_offset >= colon_bottom0 && y_offset < colon_bottom1)) {
+                unsigned colon_x0 = 80 * digit_scale_num / digit_scale_den;
+                unsigned colon_x1 = 155 * digit_scale_num / digit_scale_den;
+                unsigned colon_width = 5 * digit_scale_num / digit_scale_den;
+                unsigned origin = (unsigned)digit_origin_x;
+                for (unsigned x = 0; x < colon_width; x++)
+                    row[origin + colon_x0 + x] = row[origin + colon_x1 + x] = color;
+            }
         }
-        m5stack_text_row(y, 40 - m5stack_text_width("TAP", &DejaVu9) / 2, 228,
-                         "TAP", &DejaVu9, 0x7bef, 0);
-        m5stack_text_row(y, 200 - m5stack_text_width("SET", &DejaVu9) / 2, 228,
-                         "SET", &DejaVu9, 0x07ff, 0);
+        watch_text_row(y, left_action_center - watch_text_width("TAP", &DejaVu9, font_scale) / 2,
+                       action_y, "TAP", &DejaVu9, 0x7bef, font_scale);
+        watch_text_row(y, right_action_center - watch_text_width("SET", &DejaVu9, font_scale) / 2,
+                       action_y, "SET", &DejaVu9, 0x07ff, font_scale);
         standalone_display_backend_row(y, row);
     }
     standalone_display_backend_flush();
@@ -600,36 +696,39 @@ unsigned standalone_display_poll(unsigned mhz, bool pc_control) {
     if (controls.filter > 63) controls.filter = 63;
 #endif
 #elif (CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI)
-#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
-    mhz = m5stack_controls_update(&controls, mhz, standalone_display_backend_buttons(),
-                                  (uint32_t)(esp_timer_get_time() / 1000), pc_control);
-    if (controls.filter > 63) controls.filter = 63;
-#elif CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206 || CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
     uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
     if (!watch_date_format_loaded) watch_date_format_load();
     if (watch_clock_wake_pending) {
         watch_clock_deadline = now + 5000;
         watch_clock_wake_pending = false;
     }
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
+    unsigned buttons = standalone_display_backend_buttons();
+    mhz = m5stack_controls_update(&controls, mhz, watch_clock_mode ? 0 : buttons,
+                                  now, pc_control || watch_clock_mode);
+    if (controls.filter > 63) controls.filter = 63;
+#else
     mhz = standalone_device_lilygo_ats_mini_poll(&controls, mhz, pc_control || watch_clock_mode);
-    unsigned events = standalone_device_lilygo_ats_mini_watch_events();
-    if (!pc_control && (events & (LILYGO_WATCH_SWIPE_LEFT | LILYGO_WATCH_SWIPE_RIGHT))) {
-        watch_clock_mode = (events & LILYGO_WATCH_SWIPE_RIGHT) != 0;
+#endif
+    unsigned events = standalone_display_backend_watch_events();
+    if (!pc_control && (events & (WATCH_SWIPE_LEFT | WATCH_SWIPE_RIGHT))) {
+        watch_clock_mode = (events & WATCH_SWIPE_RIGHT) != 0;
         watch_clock_editor = false;
         watch_clock_visible = watch_clock_mode;
         if (watch_clock_mode) watch_clock_deadline = now + 5000;
         watch_clock_sampled = watch_clock_drawn = false;
-        standalone_device_lilygo_ats_mini_watch_display(true);
-    } else if (!pc_control && watch_clock_mode && (events & LILYGO_WATCH_TOUCH)) {
+        standalone_display_backend_watch_display(true);
+    } else if (!pc_control && watch_clock_mode && (events & WATCH_TOUCH)) {
         watch_clock_visible = true;
-        standalone_device_lilygo_ats_mini_watch_display(true);
+        standalone_display_backend_watch_display(true);
         watch_clock_drawn = false;
         if (watch_clock_editor) {
-            if (events & LILYGO_WATCH_TOUCH_TOP_LEFT) {
+            if (events & WATCH_TOUCH_TOP_LEFT) {
                 watch_clock_editor = false;
                 watch_clock_deadline = now + 5000;
-            } else if (events & LILYGO_WATCH_TOUCH_TOP_RIGHT) {
-                if (standalone_device_lilygo_ats_mini_watch_write_datetime(
+            } else if (events & WATCH_TOUCH_TOP_RIGHT) {
+                if (standalone_display_backend_watch_write_datetime(
                         watch_edit_year, watch_edit_month, watch_edit_day,
                         watch_edit_hour, watch_edit_minute, watch_edit_second)) {
                     watch_date_format = watch_edit_date_format;
@@ -640,15 +739,15 @@ unsigned standalone_display_poll(unsigned mhz, bool pc_control) {
                 } else {
                     watch_clock_edit_error = true;
                 }
-            } else if (events & LILYGO_WATCH_TOUCH_LEFT) {
+            } else if (events & WATCH_TOUCH_LEFT) {
                 watch_edit_adjust(-1);
-            } else if (events & LILYGO_WATCH_TOUCH_RIGHT) {
+            } else if (events & WATCH_TOUCH_RIGHT) {
                 watch_edit_adjust(1);
-            } else if (events & LILYGO_WATCH_TOUCH_CENTER) {
+            } else if (events & WATCH_TOUCH_CENTER) {
                 watch_edit_field = (watch_edit_field + 1) % 7;
                 watch_clock_edit_error = false;
             }
-        } else if (events & LILYGO_WATCH_TOUCH_RIGHT) {
+        } else if (events & WATCH_TOUCH_RIGHT) {
             watch_edit_begin();
         } else {
             watch_clock_deadline = now + 5000;
@@ -659,7 +758,7 @@ unsigned standalone_display_poll(unsigned mhz, bool pc_control) {
         controls.menu = M5_MENU_NONE;
         if (!watch_clock_editor && watch_clock_visible && (int32_t)(now - watch_clock_deadline) >= 0) {
             watch_clock_visible = false;
-            standalone_device_lilygo_ats_mini_watch_sleep();
+            standalone_display_backend_watch_sleep();
         }
     }
 #else
@@ -696,7 +795,7 @@ unsigned standalone_display_average_count(void) {
 
 void standalone_display_draw(unsigned mhz, const uint8_t *bins, unsigned fft_points, bool pc_control,
                         bool valid, unsigned cpu_percent) {
-#if CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206 || CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
     if (watch_clock_mode) {
         if (watch_clock_visible) draw_watch_clock();
         return;
@@ -706,7 +805,12 @@ void standalone_display_draw(unsigned mhz, const uint8_t *bins, unsigned fft_poi
     density_decay();
     char edges[3][12], right_status[12];
     static const char title[] = "ESP SDR M5";
-    unsigned title_end = 12 + m5stack_text_width(title, &DejaVu9);
+    const unsigned title_width = m5stack_text_width(title, &DejaVu9);
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
+    const unsigned title_left = 56;
+#else
+    const unsigned title_end = 12 + title_width;
+#endif
     const char *status = pc_control ? "PC" : controls.density_failed ? "RAM" :
                          valid ? (density ? "DENS" : "LIVE") : "WAIT";
 #if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
@@ -812,11 +916,13 @@ void standalone_display_draw(unsigned mhz, const uint8_t *bins, unsigned fft_poi
                     row[PLOT_LEFT + x] = __builtin_bswap16(waterfall_color(history[x] - waterfall_floor[index]));
             }
         }
+#if !CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
         if (y < 12) {
             for (unsigned x = 4; x < title_end && x < SCREEN_WIDTH; x++)
                 row[x] = __builtin_bswap16(COLOR_SRDECK_YELLOW_GREEN);
             m5stack_text_row(y, 6, 10, title, &DejaVu9, 0x0000, 0);
         }
+#endif
 #if CONFIG_ESP_SDR_M5STACK && M5_DISPLAY_LAYOUT_BASIC
         if (y >= 1 && y < 12) {
             text_row(y - 1, SCREEN_WIDTH / 2 - text_width(status) / 2,
@@ -856,6 +962,7 @@ void standalone_display_draw(unsigned mhz, const uint8_t *bins, unsigned fft_poi
         }
         if (!pc_control && controls.menu) m5stack_menu_row(y, menu_value);
 #elif (CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI || CONFIG_ESP_SDR_M5STACK)
+#if !CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
         if (y >= 1 && y < 12) {
             const GFXfont *font = &DejaVu12;
             m5stack_text_row(y - 1, SCREEN_WIDTH / 2 - m5stack_text_width(status, font) / 2,
@@ -863,6 +970,7 @@ void standalone_display_draw(unsigned mhz, const uint8_t *bins, unsigned fft_poi
             m5stack_text_row(y - 1, SCREEN_WIDTH - m5stack_text_width(right_status, font) - 4,
                              9, right_status, font, 0xffff, 0);
         }
+#endif
         if (y >= FREQUENCY_TOP && y < FREQUENCY_TOP + 12) {
             text_row(y - FREQUENCY_TOP, 4, edges[0], 0xffff);
             const char *center = edges[1];
@@ -886,6 +994,19 @@ void standalone_display_draw(unsigned mhz, const uint8_t *bins, unsigned fft_poi
                      COLOR_SRDECK_YELLOW_GREEN);
         }
 #endif
+#endif
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
+        if (y >= WAVESHARE_HEADER_TOP && y < WAVESHARE_HEADER_TOP + 12) {
+            const GFXfont *font = &DejaVu12;
+            for (unsigned x = title_left - 4; x < title_left + title_width + 4; x++)
+                row[x] = __builtin_bswap16(COLOR_SRDECK_YELLOW_GREEN);
+            m5stack_text_row(y - WAVESHARE_HEADER_TOP, title_left, 9, title, &DejaVu9, 0x0000, 0);
+            m5stack_text_row(y - WAVESHARE_HEADER_TOP, SCREEN_WIDTH / 2 - m5stack_text_width(status, font) / 2,
+                             9, status, font, pc_control ? 0xffe0 : 0xffff, 0);
+            m5stack_text_row(y - WAVESHARE_HEADER_TOP,
+                             SCREEN_WIDTH - 56 - m5stack_text_width(right_status, font),
+                             9, right_status, font, 0xffff, 0);
+        }
 #endif
         draw_global_tune_hints(y);
         standalone_display_backend_row(y, row);

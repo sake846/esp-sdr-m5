@@ -29,6 +29,9 @@
 #include "rx_lo.h"
 #include "esp_rom_sys.h"
 #include "ring_capture.h"
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
+#include "standalone_device_waveshare_amoled_206.h"
+#endif
 #if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
 #include "standalone_display.h"
 #include "spectrum.h"
@@ -592,6 +595,9 @@ static void handle_command(char *line) {
 
 void app_main(void) {
     esp_log_level_set("*", ESP_LOG_NONE);
+#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
+    waveshare_amoled_206_motor_off();
+#endif
 #if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
     local_bins = heap_caps_calloc(M5_LOCAL_FFT_MAX, sizeof(*local_bins) + sizeof(*local_average_power_q6),
                                   MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);

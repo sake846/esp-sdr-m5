@@ -1,4 +1,5 @@
 #pragma once
+#include <stdbool.h>
 #include <stdint.h>
 
 #if CONFIG_ESP_SDR_M5STACK_BASIC && CONFIG_ESP_SDR_M5STACK_LCD_ILI9341
@@ -57,6 +58,23 @@ static inline void standalone_display_backend_flush(void) {
 static inline void standalone_display_backend_power_off(void) {
     waveshare_amoled_206_power_off();
 }
+static inline unsigned standalone_display_backend_watch_events(void) {
+    return waveshare_amoled_206_watch_events();
+}
+static inline bool standalone_display_backend_watch_read_datetime(unsigned *year, unsigned *month, unsigned *day,
+        unsigned *hour, unsigned *minute, unsigned *second, unsigned *weekday) {
+    return waveshare_amoled_206_watch_read_datetime(year, month, day, hour, minute, second, weekday);
+}
+static inline bool standalone_display_backend_watch_write_datetime(unsigned year, unsigned month, unsigned day,
+        unsigned hour, unsigned minute, unsigned second) {
+    return waveshare_amoled_206_watch_write_datetime(year, month, day, hour, minute, second);
+}
+static inline void standalone_display_backend_watch_display(bool awake) {
+    waveshare_amoled_206_watch_display(awake);
+}
+static inline void standalone_display_backend_watch_sleep(void) {
+    waveshare_amoled_206_watch_display(false);
+}
 #elif CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
 #include "standalone_device_lilygo_ats_mini.h"
 static inline void standalone_display_backend_init(void) {
@@ -73,6 +91,25 @@ static inline void standalone_display_backend_flush(void) {
 static inline void standalone_display_backend_power_off(void) {
     standalone_device_lilygo_ats_mini_power_off();
 }
+#if CONFIG_ESP_SDR_LILYGO_T_WATCH_S3 || CONFIG_ESP_SDR_LILYGO_T_WATCH_2020
+static inline unsigned standalone_display_backend_watch_events(void) {
+    return standalone_device_lilygo_ats_mini_watch_events();
+}
+static inline bool standalone_display_backend_watch_read_datetime(unsigned *year, unsigned *month, unsigned *day,
+        unsigned *hour, unsigned *minute, unsigned *second, unsigned *weekday) {
+    return standalone_device_lilygo_ats_mini_watch_read_datetime(year, month, day, hour, minute, second, weekday);
+}
+static inline bool standalone_display_backend_watch_write_datetime(unsigned year, unsigned month, unsigned day,
+        unsigned hour, unsigned minute, unsigned second) {
+    return standalone_device_lilygo_ats_mini_watch_write_datetime(year, month, day, hour, minute, second);
+}
+static inline void standalone_display_backend_watch_display(bool awake) {
+    standalone_device_lilygo_ats_mini_watch_display(awake);
+}
+static inline void standalone_display_backend_watch_sleep(void) {
+    standalone_device_lilygo_ats_mini_watch_sleep();
+}
+#endif
 #else
 #error Select a standalone display device
 #endif
