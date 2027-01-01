@@ -1,810 +1,123 @@
-/* ESP32-S3 burst SDR over native USB Serial/JTAG and UART0. */
-#include <inttypes.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <string.h>
-#include "driver/usb_serial_jtag.h"
-#include "esp_cpu.h"
-#include "esp_err.h"
-#include "esp_event.h"
-#include "esp_heap_caps.h"
-#include "esp_log.h"
-#include "esp_phy_cert_test.h"
-#include "esp_rom_crc.h"
-#include "esp_timer.h"
-#include "esp_wifi.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "heap_memory_layout.h"
-#include "nvs_flash.h"
-#include "soc/soc.h"
+YªçŠx-®éÜj×¢ëiºÚ+Š§j[h‘éÜ¢éí×O8á:-jZ.¶›­–)Ş³Rò¢U53"Õ32'W'7B4E"÷fW"æF—fRU4"6W&–Âô¥DræBT%Câ¢ğ¢6–æ6ÇVFRÆ–çGG—W2æƒà¢6–æ6ÇVFRÇ7FF&ööÂæƒà¢6–æ6ÇVFRÇ7FF–òæƒà¢6–æ6ÇVFRÇ7G&–æræƒà¢6–æ6ÇVFR&G&—fW"÷W6%÷6W&–Åö§Fræ‚ ¢6–æ6ÇVFR&W7ö7Ræ‚ ¢6–æ6ÇVFR&W7öW'"æ‚ ¢6–æ6ÇVFR&W7öWfVçBæ‚ ¢6–æ6ÇVFR&W7ö†Vö62æ‚ ¢6–æ6ÇVFR&W7öÆöræ‚ ¢6–æ6ÇVFR&W7÷‡•ö6W'E÷FW7Bæ‚ ¢6–æ6ÇVFR&W7÷&öÕö7&2æ‚ ¢6–æ6ÇVFR&W7÷F–ÖW"æ‚ ¢6–æ6ÇVFR&W7÷v–f’æ‚ ¢6–æ6ÇVFR&g&VW'F÷2ôg&VU%Dõ2æ‚ ¢6–æ6ÇVFR&g&VW'F÷2÷F6²æ‚ ¢6–æ6ÇVFR&†VöÖVÖ÷'•öÆ–÷WBæ‚ ¢6–æ6ÇVFR&çg5öfÆ6‚æ‚ ¢6–æ6ÇVFR'6ö2÷6ö2æ‚  ¢6–æ6ÇVFR&'W'7E÷'6Ræ‚ ¢6–æ6ÇVFR&'W'7E÷†6Ræ‚ ¢6–æ6ÇVFR&'W'7E÷6W&–Âæ‚ ¢6–æ6ÇVFR&'W'7Eöw–òæ‚ ¢6–æ6ÇVFR&'W'7E÷fW'6–öâæ‚ ¢6–æ6ÇVFR'6ögGv&Uöv2æ‚ ¢6–æ6ÇVFR''…÷&V6Æ–'&F–öâæ‚ ¢6–æ6ÇVFR''…÷GVæ–æræ‚ ¢6–æ6ÇVFR''…öÆòæ‚ ¢6–æ6ÇVFR&W7÷&öÕ÷7—2æ‚ ¢6–æ6ÇVFR'&–æuö6GW&Ræ‚ ¢6–b4ôäd”uôU5õ4E%õtdU4„$UôÔôÄTEó#`¢6–æ6ÇVFR'7FæFÆöæUöFWf–6U÷vfW6†&UöÖöÆVEó#bæ‚ ¢6VæF–`¢6–b4ôäd”uôU5õ4E%ôÓU5D4²ÇÂ4ôäd”uôU5õ4E%ôÄ”Å”tòÇÂ4ôäd”uôU5õ4E%ôE5ôÔ”ä¢6–æ6ÇVFR'7FæFÆöæUöF—7Æ’æ‚ ¢6–æ6ÇVFR'7V7G'VÒæ‚ ¢6FVf–æRÓUôÄô4ÅôdeEôÔ‚C“gP¢6FVf–æRÓUôÄô4ÅôdU$tUôÔ‚gP§7FF–2&ööÂÆö6Åö6GW&S°§7FF–2Vç6–væVBÆö6Åö6GW&Uöv–ã°§7FF–2V–çC…÷B¦Æö6Åö&–ç3°§7FF–2V–çCe÷B¦Æö6ÅöfW&vU÷÷vW%÷c°¢6VæF–` ¢ò¢fVæF÷"32F7G&–rW6W2F†RcB¶”"W'GW&RBƒ6f6C„Ô5ôETÕõU4tSÓB’à¢¢F†R6öçF–çV÷W2&–ærÇ6òW6W2F†RGvò&æ·2&VÆ÷r—Bâ¶VWÆÂF‡&VRÂ–à¢¢&÷F‚E$ÒæB•$ÒÆ–6W2Â÷WBöbF†R†VæB7FF–26V7F–öç2â¢ğ¥4ô5õ$U4U%dUôÔTÔõ%•õ$Tt”ôâ…$”äuô$äµô$4RÂ$”äuô$äµôTäBÂ35÷&eöGV×“°¢6FVf–æR•õtõ$E2c3ƒP¢6FVf–æR•ô%TddU"‚‡V–çC3%÷B¢“ƒ6f6C¢6FVf–æR5$ÕôõtäU%õ$Trƒc37P¦W‡FW&âfö–BF7G&–r‡V–çC3%÷BÂV–çC3%÷BÂV–çC3%÷BÂV–çC3%÷BÂV–çC3%÷BÂV–çC3%÷BÂV–çC3%÷BÂV–çC3%÷BÂV–çC3%÷B“°¦W‡FW&âfö–B7F÷÷G…÷FöæR‡Vç6–væVB“°¢6FVf–æR‡•÷7F÷÷G…÷FöæR7F÷÷G…÷FöæP¦W‡FW&âfö–B&öÕ÷'W5÷v÷&¶ÖöFR‡fö–B“°¢6FVf–æR‡•÷'W5÷v÷&¶ÖöFR&öÕ÷'W5÷v÷&¶ÖöFP¦W‡FW&âfö–B&öÕ÷'W5÷‡E÷'…ööâ‡Vç6–væVB“°¢6FVf–æR‡•÷'W5÷‡E÷'…ööâ&öÕ÷'W5÷‡E÷'…ööà¦W‡FW&âfö–B&öÕ÷'W5÷‡E÷G…ööfb‡fö–B“°¢6FVf–æR‡•÷'W5÷‡E÷G…ööfb&öÕ÷'W5÷‡E÷G…ööf`¦W‡FW&âfö–B&öÕ÷6WE÷'†6ÆµöVâ‡Vç6–væVB“°¢6FVf–æR‡•÷6WE÷'†6ÆµöVâ&öÕ÷6WE÷'†6ÆµöVà¦W‡FW&âfö–B6WEö6†æg&W‡Vç6–væVBÂVç6–væVB“°¦W‡FW&âfö–B6WE÷&eög&Wööfg6WB‡Vç6–væVBÂVç6–væVBÂ–çB“°§7FF–2fö–B35÷GVæR‡Vç6–væVBÖ‡¢“°§7FF–2–çB35öfög3²ò¢dôe3¢ÄÂöfg6WB–â´‡¢ÂÆ–VBg&öÒF†RæW‡BGVæR¢ğ§7FF–2fö–B35÷GVæR‡Vç6–væVBÖ‡¢’°¢7FF–2Vç6–væVB6Æ–'&FVEöÖ‡£°¢–b†6Æ–'&FVEöÖ‡¢ÒÖ‡¢ÇÂ'…÷&V6Æ–'&F–öå÷7FÆR‚’’°¢'…÷&V6Æ–'&FR†Ö‡¢“°¢6Æ–'&FVEöÖ‡¢ÒÖ‡£°¢Ğ¢'…öÆõ÷Æå÷BÆâÒ'…öÆõ÷Æâ†Ö‡¢“°¢ò¢ÄÂöfg6WBÇ6ò&WV—&W2F—&V7BGVæ–æröâv’Ôf’6†ææVÂg&WVVæ6–W2â¢ğ¢&ööÂ6†ææVÂÒ35öfög2bb‚†Ö‡¢ãÒ#C"bbÖ‡¢ÃÒ#Cs"bb†Ö‡¢Ò#C"’RRÓÒ’ÇÂÖ‡¢ÓÒ#CƒB“°¢'…öÆõ÷6VÆV7B†fÇ6R“°¢6WEö6†æg&W†6†ææVÂòÖ‡¢¢#C"Â“°¢–b‚6†ææVÂ’6WE÷&eög&Wööfg6WBƒÂÆâæÖ‡¢ÂÆâæöfg6WEö¶‡¢²35öfög2“°§Ğ ¢6FVf–æR35ôe$UôÔ”â%…ôe$UôÔ”à¢6FVf–æR35ôe$UôÔ‚%…ôe$UôÔ€§7FF–2&ööÂg&WVVæ7•÷fÆ–B‡Vç6–væVBÖ‡¢’°¢&WGW&âÖ‡¢ãÒ35ôe$UôÔ”âbbÖ‡¢ÃÒ35ôe$UôÔƒ°§Ğ§7FF–2Vç6–væVBg&WVVæ7•öÖ‡¢Ò#CC°§7FF–2&ööÂ'…÷&VG“°§7FF–2&ööÂ6ögGv&Uöv5÷&ö&–æs°¢6–fFVb35õ$eõ$ô$P§7FF–2Vç6–væVB'…ö6Æö6²Ò°§7FF–2Vç6–væVB'…÷6÷W&6RÂ'…öÖöFRÂ'…öfÆrÂ'…÷v–FRÂ'…÷&WÒ2Â'…÷6²Â'…öv3°¢6VÇ6P¦VçVÒ²'…÷6÷W&6RÒÂ'…öÖöFRÒÂ'…öfÆrÒÂ'…÷v–FRÒÂ'…÷&WÒ2Â'…÷6²ÒÂ'…öv2ÒÓ°¢6VæF–`¦W‡FW&âfö–Bf÷&6U÷'…öv–â‡Vç6–væVBÂVç6–væVBÂVç6–væVB“°§7FF–2–çB'…öf–ÇFW"ÒÓ²ò¢Ó&W7F÷&W2F†R…’Ö6Æ–'&FVBWFöÖF–2ÖöFRâ¢ğ¢6–b4ôäd”uôU5õ4E%ôÓU5D4²ÇÂ4ôäd”uôU5õ4E%ôÄ”Å”tòÇÂ4ôäd”uôU5õ4E%ôE5ôÔ”ä§7FF–2&ööÂ'…öf–ÇFW%÷7åöföÆÆ÷rÒG'VS°¢6VæF–`¦W‡FW&âVç6–væVB&öÕö6†—ö“&5÷&VE&Vr‡Vç6–væVBÂVç6–væVBÂVç6–væVB“°¦W‡FW&âfö–B&öÕö6†—ö“&5÷w&—FU&Vr‡Vç6–væVBÂVç6–væVBÂVç6–væVBÂVç6–væVB“°¢ò¢Ç’öæÇ’&÷VæBâ%‚6æ6†÷C²&W7F÷&R&Vf÷&Rç’&WGVæRâ¢ğ§7FF–2Vç6–væVB'…öf–ÇFW%÷6fVE³%Ó°§7FF–2fö–B'…öf–ÇFW%öÇ’‡fö–B’°¢f÷"‡Vç6–væVB¢Ò²¢Â#²¢²²’°¢'…öf–ÇFW%÷6fVE¶¥ÒÒ&öÕö6†—ö“&5÷&VE&VrƒƒcrÂÂB²¢“°¢–b‡'…öf–ÇFW"ãÒ¢&öÕö6†—ö“&5÷w&—FU&VrƒƒcrÂÂB²¢Â‡'…öf–ÇFW%÷6fVE¶¥Òbãc7R’Â‡Vç6–væVB—'…öf–ÇFW"“°¢Ğ§Ğ§7FF–2fö–B'…öf–ÇFW%÷&W7F÷&R‡fö–B’°¢–b‡'…öf–ÇFW"ãÒ¢f÷"‡Vç6–væVB¢Ò²¢Â#²¢²²’&öÕö6†—ö“&5÷w&—FU&VrƒƒcrÂÂB²¢Â'…öf–ÇFW%÷6fVE¶¥Ò“°§Ğ¢ò¢&WV—&VB'’F†R7Fö6²$bFW7B&6†—fS²æò6†VÆÂ—2W‡÷6VBâ¢ğ¦–çB6ÖE÷'6R†6†"¦6ÖBÂ6†"¦æÖRÂ–çB¦&v2Â6†"¢¦&wb’°¢‡fö–B–6ÖC°¢‡fö–B–æÖS°¢‡fö–B–&v3°¢‡fö–B–&wc°¢&WGW&âÓ°§Ğ¢6FVf–æR6VæEö'—FW2'W'7E÷6W&–Å÷6Væ@§7FF–2fö–B&WÇ’†6öç7B6†"§2’°¢6–b4ôäd”uôU5õ4E%ôÓU5D4²ÇÂ4ôäd”uôU5õ4E%ôÄ”Å”tòÇÂ4ôäd”uôU5õ4E%ôE5ôÔ”ä¢–b†Æö6Åö6GW&RÇÂ6ögGv&Uöv5÷&ö&–ær’&WGW&ã°¢6VÇ6P¢–b‡6ögGv&Uöv5÷&ö&–ær’&WGW&ã°¢6VæF–`¢‡fö–B—6VæEö'—FW2‡2Â7G&ÆVâ‡2’“°§Ğ¢6–æ6ÇVFR&'W'7Eöv–âæ‚ ¢6–æ6ÇVFR&'W'7EöÆ–Ö—G2æ‚  §7FF–2fö–B&W&U÷'‚‡fö–B’°¢–b‡'…÷&VG’bb'…÷&V6Æ–'&F–öå÷7FÆR‚’’°¢–b†v–åöÖöFRÒt”åô„$Et$R’v–åöÆ–VBÒ'…öv–å÷fW&–f–VEö6†V6²†v–åö6öFR“°¢&WGW&ã°¢Ğ¢–b‡'…÷&WÓÒ’°¢W7÷v–f•÷6WEö6†ææVÂƒÂt”d•õ4T4ôäEô4„åôäôäR“°¢f÷&6U÷'…öv–âƒÂSRÂ“°¢'…÷&VG’ÒG'VS°¢&WGW&ã°¢Ğ¢–b‡'…÷&WÓÒ"’°¢W7÷v–f•÷6WEö6†ææVÂƒÂt”d•õ4T4ôäEô4„åôäôäR“°¢'…÷&VG’ÒG'VS°¢&WGW&ã°¢Ğ¢35÷GVæR†g&WVVæ7•öÖ‡¢“°¢‡•÷7F÷÷G…÷FöæRƒ“°¢‡•÷'W5÷v÷&¶ÖöFR‚“°¢‡•÷'W5÷‡E÷G…ööfb‚“°¢‡•÷'W5÷‡E÷'…ööâƒ“°¢‡•÷6WE÷'†6ÆµöVâƒ“°¢'…öÆõ÷6VÆV7B‡'…öÆõ÷Æâ†g&WVVæ7•öÖ‡¢’æÇFW&æFR“°¢W7÷&öÕöFVÆ•÷W2ƒ3“°¢v–åöÇ’‚“°¢'…÷&VG’ÒG'VS°§Ğ¢ò¢6†æv–ærv–âæVVG2æò6†ææVÂõ%U2&V6öæf–wW&F–öââF†B6WGW&VÆV6W0¢¢f÷&6VBv–âæB'&–VfÇ’6VÆV7G2F†R…’w2FVfVÇBv–ââ¢ğ§7FF–2fö–Bv–å÷&V6öæf–wW&R‡fö–B’°¢–b‚'…÷&VG’ÇÂ'…÷&V6Æ–'&F–öå÷7FÆR‚’¢&W&U÷'‚‚“°¢VÇ6P¢v–åöÇ’‚“°§Ğ¢6–æ6ÇVFR&f–ÇFW%÷&ö&Ræ‚ ¢6–æ6ÇVFR&GV×÷&ö&Ræ‚  ¢6–æ6ÇVFR&'W'7Eö6GW&Ræ‚ ¢6–fFVb4ÕÄUõ$DUõ$ô$P¢ò¢föÆF–ÆRÂ&÷VæFVBGV×Ö6Æö6²÷6÷W&6R–çfW7F–vF–öã²W†6ÇVFVBg&öÒ&VÆV6W2â¢ğ§7FF–2Vç6–væVB&ö&U÷6÷W&6RÂ&ö&Uö6Æö6²Â&ö&UöF2ÒC°¦W‡FW&âfö–B&öÕöF5÷&FU÷6WB‡Vç6–væVB“°§7FF–2&ööÂ&ö&Uö6GW&S°¢6VæF–`¢ò¢F†R4„4Rv—BæBG&–vvW"'Vâg&öÒ•$Ò6òfÆ6‚66†RÖ—76W26ææ÷@¢¢FVÆ’F–ÖVB6GW&Râ¢ğ§7FF–2–çCcE÷B•$ÕôEE"õöGG&–'WFUõò‚†æö–æÆ–æR’’GV×÷G&–vvW"‡V–çC3%÷BÆæW2ÂV–çC3%÷B÷væW"ÂV–çC3%÷B7G&Â’°¢–b‚'W'7E÷†6Uö&Vv–â‚’’&WGW&âÓ°¢–çCcE÷B7F'BÒW7÷F–ÖW%övWE÷F–ÖR‚“°¢$Tuõu$•DRƒƒc36CV2Â“°¢$Tuõu$•DRƒƒc36C“ÂÆæW2“°¢$Tuõu$•DR…5$ÕôõtäU%õ$TrÂ÷væW"“°¢$Tuõu$•DRƒƒc36CV2Â7G&Â“°¢$Tuõu$•DRƒƒc36CV2Â7G&ÂÂƒRÃÂ’’“°¢'W'7E÷†6UöVæB‚“°¢$Tuõu$•DRƒƒc36CV2Â7G&Â“°¢&WGW&â7F'C°§Ğ §7FF–2&ööÂ7V—&Uö—‡Vç6–væVBâÂVç6–væVBF—f–FW"Â6öç7BV–çC3%÷B¢¦FFÂVç6–væVB¦6GW&U÷W2’°¢–b†ââ•õtõ$E2’°¢&WÇ’‚$U%"&w5Æâ"“°¢&WGW&âfÇ6S°¢Ğ¢–b†F—f–FW"ÒbbF—f–FW"ÒbbF—f–FW"Òb’°¢&WÇ’‚$U%"&FUÆâ"“°¢&WGW&âfÇ6S°¢Ğ¢&W&U÷'‚‚“°¢6–b4ôäd”uôU5õ4E%ôÓU5D4²ÇÂ4ôäd”uôU5õ4E%ôÄ”Å”tòÇÂ4ôäd”uôU5õ4E%ôE5ôÔ”ä¢–b†v–åöÖöFRÓÒt”åõ4ôeEt$Rbb6ögGv&Uöv5÷&ö&–ærbbÆö6Åö6GW&R’°¢6VÇ6P¢–b†v–åöÖöFRÓÒt”åõ4ôeEt$Rbb6ögGv&Uöv5÷&ö&–ær’°¢6VæF–`¢Vç6–væVB&VÆV6U÷7G&V²Ò°¢f÷"‡Vç6–væVB&÷^|ã‹h‘éì¶»§q«^u›ÚY\œİÜÙ\šX[ÚYJ›ÛÛX\ÙY
+HÂˆİ]XÈ[İ™^ÜÛ™^Ùœ˜[YK]™\˜YÙWÜİ\Âˆİ]XÈZ[İœ˜[YWİÛÜš×İ\ÎÂˆİ]XÈ›ÛÛÚİÚ[™×ÜÎÂˆİ]XÈ[œÚYÛ™Y×ÛZ‹Û˜\ÚİÛZ‹Û˜\ÚİÜ˜]KÛ˜\ÚİÙ™Û˜\ÚİØ]™\˜YÙWİ\™Ù]Âˆİ]XÈ[œÚYÛ™YÜWÜ\˜Ù[]™\˜YÙWØÛİ[]™\˜YÙWÜÛİ]™\˜YÙWÙØZ[Âˆİ]XÈ[œÚYÛ™Yœ˜[YWÚ\WÜXZÎÂˆİ]XÈ[œÚYÛ™YYØ×Ü™[X\ÙWÜİ™XZÎÂˆİ]XÈZ[Ì—İYØ×ÜXZ×ÜNÂˆİ]XÈ›ÛÛYØ×ÜXZ×Ü™XYNÂˆİ]XÈ›ÛÛYØ×İØ\×Ù[˜X›YÂˆZ[İ
+˜š[œÈHØØ[Øš[œÎÂˆZ[M—İ
+˜]™\˜YÙWÜİÙ\—ÜMˆHØØ[Ø]™\˜YÙWÜİÙ\—ÜMÂˆİ]XÈÛÛœİZ[M—İÙ×ØYÜM–×HHÂˆÎKÍMÌKNÌ‹Œ‹ŒKN‹MKMLËLÎLKLL‹LKLK‹ÌË‹NKˆLËË‹ÎÍÌËŒ‹NKMËMKML‹LKLKË‹ˆ‹KËËË‹‹‹‹‹KKKKKKKKˆKˆNÂˆİ]XÈÛÛœİZ[M—İÙ×ØÛİ[ÜM–ÓMWÓĞĞSĞU‘TQÑWÓPV
+ÈWHHÂˆÎKŒLKÍÌKMKNM‹L‹LMM‹LŒŒKLLÌÌËLÎKM‹MËMLKMMKˆNÂˆ[İ›İÈH\Üİ[Y\—ÙÙ]İ[YJ
+NÂˆYˆ
+›İÈ™^ÜÛ
+H™]\›Âˆ™^ÜÛH›İÈ
+ÈŒÂˆ[œÚYÛ™YZˆHİ[™[Û™WÙ\Ü^WÜÛ
+œ™\]Y[˜ŞWÛZ‹X\ÙY
+NÂˆYˆ
+ZˆOHœ™\]Y[˜ŞWÛZŠHÂˆœ™\]Y[˜ŞWÛZˆHZÂˆÜ™XYHH˜[ÙNÂˆ™\\™WÜ
 
-#include "burst_parse.h"
-#include "burst_serial.h"
-#include "burst_gpio.h"
-#include "burst_version.h"
-#include "software_agc.h"
-#include "rx_recalibration.h"
-#include "rx_tuning.h"
-#include "rx_lo.h"
-#include "esp_rom_sys.h"
-#include "ring_capture.h"
-#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
-#include "standalone_device_waveshare_amoled_206.h"
-#endif
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-#include "standalone_display.h"
-#include "spectrum.h"
-#define M5_LOCAL_FFT_MAX 4096u
-#define M5_LOCAL_AVERAGE_MAX 16u
-static bool local_capture;
-static unsigned local_capture_gain;
-static uint8_t *local_bins;
-static uint16_t *local_average_power_q6;
-#endif
+NÂˆBˆ›ÛÛYØ×Ù[˜X›YHØZ[—Û[ÙHOHĞRS—ÔÓÑ•ĞT‘NÂˆYˆ
+YØ×Ù[˜X›YOHYØ×İØ\×Ù[˜X›Y
+HÂˆYØ×İØ\×Ù[˜X›YHYØ×Ù[˜X›YÂˆYØ×ÜXZ×Ü™XYHH˜[ÙNÂˆYØ×Ü™[X\ÙWÜİ™XZÈHÂˆBˆÚYˆÓÓ‘’Q×ÑTÔÔÑ—ÓMTÕPÒÈÓÓ‘’Q×ÑTÔÔÑ—ÓSQÓÈÓÓ‘’Q×ÑTÔÔÑ—ĞU×ÓRS’BˆYˆ
+Ùš[\—ÜÜ[—Ù›ÛİÊHÙš[\ˆHØ˜[™ÚYÙØ\
+İ[™[Û™WÙ\Ü^WÜÜ[Š
+JNÂˆÙ[™Y‚ˆYˆ
+X\ÙY
+HÂˆYˆ
+\ÚİÚ[™×ÜÈ×ÛZˆOHœ™\]Y[˜ŞWÛZŠHÂˆİ[™[Û™WÙ\Ü^WÜÙ]ÙØZ[—Ú[™^
+ØZ[—ØÛÙJNÂˆİ[™[Û™WÙ\Ü^WÙ˜]Êœ™\]Y[˜ŞWÛZ‹š[œËİ[™[Û™WÙ\Ü^WÙ™ÜÚ[Ê
+KYKYKÜWÜ\˜Ù[
+NÂˆBˆÚİÚ[™×ÜÈHYNÂˆ×ÛZˆHœ™\]Y[˜ŞWÛZÂˆ™]\›ÂˆBˆYˆ
+ÚİÚ[™×ÜÊHÂˆÚİÚ[™×ÜÈH˜[ÙNÂˆYØ×ÜXZ×Ü™XYHH˜[ÙNÂˆYØ×Ü™[X\ÙWÜİ™XZÈHÂˆœ˜[YWÚ\WÜXZÈHÂˆÜXİ[WÜÛ˜\ÚİÜ™\Ù]ÙÊ
+NÂˆ]™\˜YÙWØÛİ[H]™\˜YÙWÜÛİHÂˆœ˜[YWİÛÜš×İ\ÈHÂˆ]™\˜YÙWÜİ\HÂˆBˆ[œÚYÛ™Y˜]HHİ[™[Û™WÙ\Ü^WÜ˜]J
+NÂˆ[œÚYÛ™Y™ÜÚ[ÈHİ[™[Û™WÙ\Ü^WÙ™ÜÚ[Ê
+NÂˆ[œÚYÛ™Y]™\˜YÙWİ\™Ù]Hİ[™[Û™WÙ\Ü^WØ]™\˜YÙWØÛİ[
 
-/* Vendor S3 adctrig uses the 64 KiB aperture at 0x3fcd0000 (MAC_DUMP_USAGE=4).
- * The continuous ring also uses the two banks below it. Keep all three, in
- * both DRAM and IRAM aliases, out of the heap and static sections. */
-SOC_RESERVE_MEMORY_REGION(RING_BANK_BASE, RING_BANK_END, s3_rf_dump);
-#define IQ_WORDS       16380u
-#define IQ_BUFFER      ((uint32_t *)0x3fcd0000)
-#define SRAM_OWNER_REG 0x600c101cu
-extern void adctrig(uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t);
-extern void stop_tx_tone(unsigned);
-#define phy_stop_tx_tone stop_tx_tone
-extern void rom_pbus_workmode(void);
-#define phy_pbus_workmode rom_pbus_workmode
-extern void rom_pbus_xpd_rx_on(unsigned);
-#define phy_pbus_xpd_rx_on rom_pbus_xpd_rx_on
-extern void rom_pbus_xpd_tx_off(void);
-#define phy_pbus_xpd_tx_off rom_pbus_xpd_tx_off
-extern void rom_set_rxclk_en(unsigned);
-#define phy_set_rxclk_en rom_set_rxclk_en
-extern void set_chanfreq(unsigned, unsigned);
-extern void set_rf_freq_offset(unsigned, unsigned, int);
-static void s3_tune(unsigned mhz);
-static int s3_fofs; /* FOFS: PLL offset in kHz, applied from the next tune */
-static void s3_tune(unsigned mhz) {
-    static unsigned calibrated_mhz;
-    if (calibrated_mhz != mhz || rx_recalibration_stale()) {
-        rx_recalibrate(mhz);
-        calibrated_mhz = mhz;
-    }
-    rx_lo_plan_t plan = rx_lo_plan(mhz);
-    /* A PLL offset also requires direct tuning on Wi-Fi channel frequencies. */
-    bool channel = !s3_fofs && ((mhz >= 2412 && mhz <= 2472 && (mhz - 2412) % 5 == 0) || mhz == 2484);
-    rx_lo_select(false);
-    set_chanfreq(channel ? mhz : 2412, 0);
-    if (!channel) set_rf_freq_offset(0, plan.mhz, plan.offset_khz + s3_fofs);
-}
+NÂˆYˆ
+Û˜\ÚİÛZˆOHœ™\]Y[˜ŞWÛZˆÛ˜\ÚİÜ˜]HOH˜]HÛ˜\ÚİÙ™OH™ÜÚ[ÈˆÛ˜\ÚİØ]™\˜YÙWİ\™Ù]OH]™\˜YÙWİ\™Ù]
+HÂˆÜXİ[WÜÛ˜\ÚİÜ™\Ù]ÙÊ
+NÂˆÛ˜\ÚİÛZˆHœ™\]Y[˜ŞWÛZÂˆÛ˜\ÚİÜ˜]HH˜]NÂˆÛ˜\ÚİÙ™H™ÜÚ[ÎÂˆÛ˜\ÚİØ]™\˜YÙWİ\™Ù]H]™\˜YÙWİ\™Ù]ÂˆYØ×ÜXZ×Ü™XYHH˜[ÙNÂˆYØ×Ü™[X\ÙWÜİ™XZÈHÂˆœ˜[YWÚ\WÜXZÈHÂˆ]™\˜YÙWØÛİ[H]™\˜YÙWÜÛİHÂˆœ˜[YWİÛÜš×İ\ÈHÂˆ]™\˜YÙWÜİ\HÂˆBˆ›İÈH\Üİ[Y\—ÙÙ]İ[YJ
+NÂˆYˆ
+X]™\˜YÙWÜİ\
+HÂˆ]™\˜YÙWÜİ\H›İÎÂˆ™^Ùœ˜[YHH›İÈ
+ÈLÂˆBˆYˆ
+›İÈ™^Ùœ˜[YH	‰ˆ]™\˜YÙWÜÛİ]™\˜YÙWİ\™Ù]
+HÂˆZ[İYWÜÛİÈH
+Z[İ
+J›İÈH]™\˜YÙWÜİ\
+H
+ˆ]™\˜YÙWİ\™Ù]
+ˆˆÈLÂˆYˆ
+YWÜÛİÊHÂˆ[œÚYÛ™YYWÜÛİH
+[œÚYÛ™Y
+J
+YWÜÛİÈHJHÈŠNÂˆYˆ
+YWÜÛİH]™\˜YÙWİ\™Ù]
+HYWÜÛİH]™\˜YÙWİ\™Ù]HNÂˆYˆ
+YWÜÛİH]™\˜YÙWÜÛİ
+HÂˆ]™\˜YÙWÜÛİHYWÜÛİ
+ÈNÂˆ[İÛÜš×Üİ\H\Üİ[Y\—ÙÙ]İ[YJ
+NÂˆØØ[ØØ\\™HHYNÂˆ[œÚYÛ™Y\WÜXZÈHÂˆ›ÛÛØ\\™YHÜXİ[WÜÛ˜\ÚİÚ[œXÙWÜXZÊ˜]K™ÜÚ[ËÜXİ[WØXÜ]Z\™Kš[œËˆ
+[M—İ
+ŠRTWĞ•Q‘‘T‹	š\WÜXZÊNÂˆØØ[ØØ\\™HH˜[ÙNÂˆ[İÛÜš×Ù[™H\Üİ[Y\—ÙÙ]İ[YJ
+NÂˆœ˜[YWİÛÜš×İ\È
+ÏH
+Z[İ
+JÛÜš×Ù[™HÛÜš×Üİ\
+NÂˆYˆ
+Ø\\™Y
+HÂˆYˆ
+\WÜXZÈˆœ˜[YWÚ\WÜXZÊHœ˜[YWÚ\WÜXZÈH\WÜXZÎÂˆÊˆÈ›İZ^‘•œ˜[Y\ÈØ\\™Y]Y™™\™[HØZ[ˆ[™XÙ\Ëˆ
+‹ÂˆYˆ
+]™\˜YÙWØÛİ[	‰ˆ]™\˜YÙWÙØZ[ˆOHØZ[—ØÛÙJH]™\˜YÙWØÛİ[HÂˆYˆ
+X]™\˜YÙWØÛİ[
+H]™\˜YÙWÙØZ[ˆHØZ[—ØÛÙNÂˆYˆ
+X]™\˜YÙWØÛİ[
+HÂˆ›Üˆ
+[œÚYÛ™YˆHÈˆ™ÜÚ[ÎÈŠÊÊH]™\˜YÙWÜİÙ\—ÜM–Ú—HHš[œÖÚ—HÂˆH[ÙHÂˆ›Üˆ
+[œÚYÛ™YˆHÈˆ™ÜÚ[ÎÈŠÊÊHÂˆ[œÚYÛ™Y˜[YHHš[œÖÚ—H‹İ[HH]™\˜YÙWÜİÙ\—ÜM–Ú—NÂˆYˆ
+]˜[YJHÛÛ[YNÂˆYˆ
+\İ[JHÂˆ]™\˜YÙWÜİÙ\—ÜM–Ú—HH˜[YNÂˆÛÛ[YNÂˆBˆ[œÚYÛ™YYÚHİ[Hˆ˜[YHÈİ[Hˆ˜[YKİÈHİ[Hˆ˜[YHÈ˜[YHˆİ[NÂˆ[œÚYÛ™YY™™\™[˜ÙHH
+YÚHİÈ
+ÈÌŠHˆÂˆ[œÚYÛ™YÛÜœ™Xİ[ÛˆHY™™\™[˜ÙHÚ^™[ÙŠÙ×ØYÜMŠHÈÚ^™[ÙŠÙ×ØYÜM–ÌJBˆÈÙ×ØYÜM–ÙY™™\™[˜ÙWHˆÂˆ]™\˜YÙWÜİÙ\—ÜM–Ú—HHYÚ
+ÈÛÜœ™Xİ[ÛÂˆBˆBˆ]™\˜YÙWØÛİ[
+ÊÎÂˆBˆBˆBˆBˆ›İÈH\Üİ[Y\—ÙÙ]İ[YJ
+NÂˆYˆ
+›İÈ™^Ùœ˜[YJH™]\›Âˆ›ÛÛ˜[YH]™\˜YÙWØÛİ[OHÂˆYˆ
+˜[Y
+HÂˆ[œÚYÛ™Y›Ü›X[^™HHÙ×ØÛİ[ÜM–Ø]™\˜YÙWØÛİ[NÂˆ›Üˆ
+[œÚYÛ™YˆHÈˆ™ÜÚ[ÎÈŠÊÊHÂˆ[œÚYÛ™Yİ[HH]™\˜YÙWÜİÙ\—ÜM–Ú—NÂˆ[œÚYÛ™YYX[ˆHİ[Hˆ›Ü›X[^™HÈ
+İ[HH›Ü›X[^™H
+ÈÌŠHˆˆˆÂˆš[œÖÚ—HHYX[ˆˆMHÈMHˆ
+Z[İ
+[YX[ÂˆBˆBˆ[İ˜]×Üİ\H\Üİ[Y\—ÙÙ]İ[YJ
+NÂˆİ[™[Û™WÙ\Ü^WÜÙ]ÙØZ[—Ú[™^
+ØZ[—ØÛÙJNÂˆİ[™[Û™WÙ\Ü^WÜÙ]Ù[œÚ]WØÛÛ^
+ØØ[ØØ\\™WÙØZ[‹Ùš[\‹š[™×ØØ\\™WÙ×Û[ÙK]™\˜YÙWØÛİ[
+NÂˆİ[™[Û™WÙ\Ü^WÙ˜]Êœ™\]Y[˜ŞWÛZ‹š[œË™ÜÚ[Ë˜[ÙK˜[YÜWÜ\˜Ù[
+NÂˆ[İ˜]×Ù[™H\Üİ[Y\—ÙÙ]İ[YJ
+NÂˆœ˜[YWİÛÜš×İ\È
+ÏH
+Z[İ
+J˜]×Ù[™H˜]×Üİ\
+NÂˆ[İœ˜[YWÙ[™H˜]×Ù[™ÂˆYˆ
+ØZ[—Û[ÙHOHĞRS—ÔÓÑ•ĞT‘H	‰ˆ˜[Y	‰ˆœ˜[YWÚ\WÜXZÊHÂˆ[İYØ×Üİ\H\Üİ[Y\—ÙÙ]İ[YJ
+NÂˆ[œÚYÛ™YXZÈHÛÙØ\™WØYØ×ÜÛ[ÛİÜXZÊœ˜[YWÚ\WÜXZË	˜YØ×ÜXZ×ÜN	˜YØ×ÜXZ×Ü™XYJNÂˆ[œÚYÛ™Y™^ÙØZ[ˆHÛÙØ\™WØYØ×Û™^ÙØZ[ŠXZËØZ[—ØÛÙKĞRS—ÓRS‹ØZ[—ÛX^
 
-#define S3_FREQ_MIN RX_FREQ_MIN
-#define S3_FREQ_MAX RX_FREQ_MAX
-static bool frequency_valid(unsigned mhz) {
-    return mhz >= S3_FREQ_MIN && mhz <= S3_FREQ_MAX;
-}
-static unsigned frequency_mhz = 2440;
-static bool rx_ready;
-static bool software_agc_probing;
-#ifdef S3_RF_PROBE
-static unsigned rx_clock = 0;
-static unsigned rx_source, rx_mode, rx_flag, rx_wide, rx_prep = 3, rx_pack, rx_agc;
-#else
-enum { rx_source = 0, rx_mode = 0, rx_flag = 0, rx_wide = 0, rx_prep = 3, rx_pack = 0, rx_agc = 0 };
-#endif
-extern void force_rx_gain(unsigned, unsigned, unsigned);
-static int rx_filter = -1; /* -1 restores the PHY-calibrated automatic mode. */
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-static bool rx_filter_span_follow = true;
-#endif
-extern unsigned rom_chip_i2c_readReg(unsigned, unsigned, unsigned);
-extern void rom_chip_i2c_writeReg(unsigned, unsigned, unsigned, unsigned);
-/* Apply only around an RX snapshot; restore before any retune. */
-static unsigned rx_filter_saved[2];
-static void rx_filter_apply(void) {
-    for (unsigned j = 0; j < 2; j++) {
-        rx_filter_saved[j] = rom_chip_i2c_readReg(0x67, 0, 4 + j);
-        if (rx_filter >= 0)
-            rom_chip_i2c_writeReg(0x67, 0, 4 + j, (rx_filter_saved[j] & ~63u) | (unsigned)rx_filter);
-    }
-}
-static void rx_filter_restore(void) {
-    if (rx_filter >= 0)
-        for (unsigned j = 0; j < 2; j++) rom_chip_i2c_writeReg(0x67, 0, 4 + j, rx_filter_saved[j]);
-}
-/* Required by the stock RF test archive; no shell is exposed. */
-int cmd_parse(char *cmd, char *name, int *argc, char **argv) {
-    (void)cmd;
-    (void)name;
-    (void)argc;
-    (void)argv;
-    return -1;
-}
-#define send_bytes burst_serial_send
-static void reply(const char *s) {
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-    if (local_capture || software_agc_probing) return;
-#else
-    if (software_agc_probing) return;
-#endif
-    (void)send_bytes(s, strlen(s));
-}
-#include "burst_gain.h"
-#include "burst_limits.h"
-
-static void prepare_rx(void) {
-    if (rx_ready && !rx_recalibration_stale()) {
-        if (gain_mode != GAIN_HARDWARE) gain_applied = rx_gain_verified_check(gain_code);
-        return;
-    }
-    if (rx_prep == 1) {
-        esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
-        force_rx_gain(1, 55, 0);
-        rx_ready = true;
-        return;
-    }
-    if (rx_prep == 2) {
-        esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
-        rx_ready = true;
-        return;
-    }
-    s3_tune(frequency_mhz);
-    phy_stop_tx_tone(1);
-    phy_pbus_workmode();
-    phy_pbus_xpd_tx_off();
-    phy_pbus_xpd_rx_on(1);
-    phy_set_rxclk_en(1);
-    rx_lo_select(rx_lo_plan(frequency_mhz).alternate);
-    esp_rom_delay_us(3000);
-    gain_apply();
-    rx_ready = true;
-}
-/* Changing gain needs no channel/PBUS reconfiguration. That setup releases
- * forced gain and briefly selects the PHY's default gain. */
-static void gain_reconfigure(void) {
-    if (!rx_ready || rx_recalibration_stale())
-        prepare_rx();
-    else
-        gain_apply();
-}
-#include "filter_probe.h"
-#include "dump_probe.h"
-
-#include "burst_capture.h"
-#ifdef SAMPLE_RATE_PROBE
-/* Volatile, bounded dump-clock/source investigation; excluded from releases. */
-static unsigned probe_source, probe_clock, probe_adc = 4;
-extern void rom_dac_rate_set(unsigned);
-static bool probe_capture;
-#endif
-static bool acquire_iq(unsigned n, unsigned divider, const uint32_t **data, unsigned *capture_us) {
-    if (n > IQ_WORDS) {
-        reply("ERR args\n");
-        return false;
-    }
-    if (divider != 0 && divider != 1 && divider != 6) {
-        reply("ERR rate\n");
-        return false;
-    }
-    prepare_rx();
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-    if (gain_mode == GAIN_SOFTWARE && !software_agc_probing && !local_capture) {
-#else
-    if (gain_mode == GAIN_SOFTWARE && !software_agc_probing) {
-#endif
-        unsigned release_streak = 0;
-        for (unsigned round = 0; round < SOFTWARE_AGC_MAX_ROUNDS; round++) {
-            const uint32_t *probe_iq;
-            unsigned probe_us;
-            software_agc_probing = true;
-            bool probed = acquire_iq(SOFTWARE_AGC_PROBE_SAMPLES, divider, &probe_iq, &probe_us);
-            software_agc_probing = false;
-            if (!probed) break;
-            unsigned peak = software_agc_peak(probe_iq, SOFTWARE_AGC_PROBE_SAMPLES);
-            unsigned next = software_agc_next_gain(peak, gain_code, GAIN_MIN, gain_max(), &release_streak);
-            if (next == gain_code) {
-                if (peak <= SOFTWARE_AGC_RELEASE_PEAK_MAX &&
-                    release_streak < SOFTWARE_AGC_RELEASE_CONFIRMATIONS)
-                    continue;
-                break;
-            }
-            gain_code = next;
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-            spectrum_snapshot_reset_dc();
-#endif
-            gain_reconfigure();
-        }
-    }
-
-    if (!gain_applied) {
-        reply("ERR gain\n");
-        return false;
-    }
-
-    for (unsigned j = 0; j < n; j++) IQ_BUFFER[j] = 0xa5a0055au;
-    rx_filter_apply();
-#ifdef SAMPLE_RATE_PROBE
-    unsigned adc_saved = rom_chip_i2c_readReg(0x66, 0, 4);
-    if (probe_adc < 4) rom_chip_i2c_writeReg(0x66, 0, 4, (adc_saved & ~12u) | (probe_adc << 2));
-#endif
-    uint32_t owner = REG_READ(SRAM_OWNER_REG);
-    int64_t start = esp_timer_get_time();
-    REG_WRITE(0x60033d5c, 0);
-    REG_WRITE(0x60033d90, rx_pack | ((rx_pack + 1) << 6) | ((rx_pack + 2) << 12) | ((rx_pack + 3) << 18) |
-                              (rx_agc << 24));
-    REG_WRITE(SRAM_OWNER_REG, (owner & ~15u) | 4u);
-    /* Native dump clocks verified with B210: bit15 halves 80 to 40 MS/s;
-     * bit16 selects the 16 MS/s hardware path. No software resampling. */
-    uint32_t rate_bits = divider == 1 ? (1u << 15) : divider == 6 ? (1u << 16) : 0;
-    uint32_t ctrl =
-        0x80000000u | rate_bits | (rx_wide << 17) | (rx_flag << 16) | (rx_source << 20) | (rx_mode << 28) | n;
-#ifdef S3_RF_PROBE
-    ctrl |= rx_clock << 15;
-#endif
-#ifdef SAMPLE_RATE_PROBE
-    if (probe_capture) ctrl = (ctrl & ~0x7ff38000u) | (probe_source << 20) | (probe_clock << 15);
-#endif
-    REG_WRITE(0x60033d5c, ctrl);
-    REG_WRITE(0x60033d5c, ctrl | (1u << 19));
-    REG_WRITE(0x60033d5c, ctrl);
-    while (!(REG_READ(0x60033d5c) & (1u << 18)) && esp_timer_get_time() - start < 20000) {}
-    bool done = (REG_READ(0x60033d5c) & (1u << 18)) != 0;
-    uint32_t elapsed = esp_timer_get_time() - start;
-    REG_WRITE(0x60033d5c, 0);
-    REG_WRITE(SRAM_OWNER_REG, owner);
-    rx_filter_restore();
-#ifdef SAMPLE_RATE_PROBE
-    if (probe_adc < 4) rom_chip_i2c_writeReg(0x66, 0, 4, adc_saved);
-#endif
-    if (!done) {
-        reply("ERR capture_timeout\n");
-        return false;
-    }
-    for (unsigned j = 0; j < n; j++) {
-        if (IQ_BUFFER[j] == 0xa5a0055au) {
-            reply("ERR capture_timeout\n");
-            return false;
-        }
-    }
-    *data = IQ_BUFFER;
-    *capture_us = elapsed;
-    return true;
-}
-
-static bool capture(unsigned n, unsigned divider, unsigned format) {
-    const uint32_t *data;
-    unsigned elapsed;
-    if (!acquire_iq(n, divider, &data, &elapsed)) return false;
-    (void)data;
-    return burst_send_capture(n, format, elapsed);
-}
-
-/* Continuous modes (ring_capture.c). Reports end with one text line:
- * <TAG> status detail units pairs elapsed_us late_max work_max_cycles
- *       frames drops abandoned ffts stopped_by_host */
-static void ring_report(const char *tag, const ring_result_t *r) {
-    char h[224];
-    snprintf(h, sizeof(h),
-             "%s %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu64 " %" PRIu64 " %" PRIu32 " %" PRIu32 " %" PRIu32
-             " %" PRIu32 " %" PRIu32 " %" PRIu32 " %u\n",
-             tag, r->status, r->detail, r->units, r->pairs, r->elapsed_us, r->late_max, r->work_max,
-             r->frames, r->drops, r->abandoned, r->ffts, (unsigned)r->stopped_by_host);
-    reply(h);
-}
-/* RINGCAP payload: "RINGDATA units rate_hz n0 n1 n2 crc32\n", then the units'
- * raw 32-bit IQ words back to back (gapless), then the RINGCAP report. */
-static void ring_send_capture(const ring_result_t *r, unsigned rate) {
-    uint32_t crc = 0;
-    for (unsigned u = 0; u < r->units; u++) {
-        const uint32_t *p = ring_capture_bank(r->cap[u].bank);
-        unsigned first = r->cap[u].first, n = r->cap[u].count, head = RING_PAIRS - first;
-        if (head > n) head = n;
-        crc = esp_rom_crc32_le(crc, (const uint8_t *)(p + first), head * 4);
-        crc = esp_rom_crc32_le(crc, (const uint8_t *)p, (n - head) * 4);
-    }
-    char h[128];
-    snprintf(h, sizeof(h), "RINGDATA %" PRIu32 " %u %" PRIu32 " %" PRIu32 " %" PRIu32 " %08" PRIx32 "\n",
-             r->units, ring_capture_rate_hz(rate), r->cap[0].count, r->units > 1 ? r->cap[1].count : 0,
-             r->units > 2 ? r->cap[2].count : 0, crc);
-    reply(h);
-    for (unsigned u = 0; u < r->units; u++) {
-        const uint32_t *p = ring_capture_bank(r->cap[u].bank);
-        unsigned first = r->cap[u].first, n = r->cap[u].count, head = RING_PAIRS - first;
-        if (head > n) head = n;
-        (void)send_bytes(p + first, head * 4);
-        if (n > head) (void)send_bytes(p, (n - head) * 4);
-    }
-}
-static bool ring_command(const char *line) {
-    unsigned ms, rate, stride, upf, mode, units, nfft, sflag = 0, n;
-    char extra;
-    int k;
-    if (!strcmp(line, "DUAL?")) {
-        char h[48];
-        snprintf(h, sizeof(h), "DUAL %u %u\n",
-                 (unsigned)ring_capture_dual_active() * (ring_capture_assist ? 1u : 2u),
-                 (unsigned)ring_capture_core1_alive());
-        reply(h);
-        return true;
-    }
-    if (!strncmp(line, "FOFS ", 5)) {
-        /* +-1 MHz covers every frequency between whole-MHz FREQ steps. */
-        int off;
-        if (!burst_parse_int(line + 5, -1000, 1000, &off)) {
-            reply("ERR args\n");
-            return true;
-        }
-        s3_fofs = off;
-        rx_ready = false;
-        prepare_rx();
-        reply("OK\n");
-        return true;
-    }
-    if (!strcmp(line, "DC?")) {
-        char h[16];
-        snprintf(h, sizeof(h), "DC %u\n", ring_capture_dc_mode);
-        reply(h);
-        return true;
-    }
-    if (sscanf(line, "DC %u %c", &n, &extra) == 1 && n < 2) {
-        ring_capture_dc_mode = n;
-        reply("OK\n");
-        return true;
-    }
-    if (!strcmp(line, "ASSIST?")) {
-        char h[48];
-        snprintf(h, sizeof(h), "ASSIST %u %" PRIu32 "\n", (unsigned)ring_capture_assist,
-                 ring_capture_c0_blocks);
-        reply(h);
-        return true;
-    }
-    if (sscanf(line, "DUAL %u %c", &n, &extra) == 1 && n < 3) {
-        ring_capture_set_dual(n != 0);
-        ring_capture_assist = n == 1;
-        reply("OK\n");
-        return true;
-    }
-    ring_config_t c = {0};
-    char start_reply[96] = {0};
-    const char *tag;
-    bool usb = burst_serial_port() == BURST_SERIAL_USB;
-    if (!strcmp(line, "SPECINFO?")) {
-        /* Worker profiles include 512 bins; retain the staged fallback when
-         * the worker is unavailable or explicitly disabled. */
-        if (ring_capture_dual_active())
-            reply(
-                "SPECINFO {\"continuous\":true,\"transports\":[\"USB\"],\"profiles\":["
-                "[16000000,6,256,2,1],[16000000,6,512,2,2],[16000000,6,1024,2,4],[16000000,6,2048,3,7],"
-                "[40000000,1,256,5,3],[40000000,1,512,5,5],[40000000,1,1024,5,9],[40000000,1,2048,7,17],"
-                "[80000000,0,256,10,6],[80000000,0,512,12,10],[80000000,0,1024,14,16],[80000000,0,2048,14,30]]}\n");
-        else
-            reply(
-                "SPECINFO {\"continuous\":true,\"transports\":[\"USB\"],\"profiles\":["
-                "[16000000,6,256,4,2],[16000000,6,512,6,3],[16000000,6,1024,8,4],[16000000,6,2048,6,8],"
-                "[40000000,1,256,12,4],[40000000,1,512,12,6],[40000000,1,1024,18,10],[40000000,1,2048,10,20],"
-                "[80000000,0,256,48,8],[80000000,0,512,32,12],[80000000,0,1024,24,16],[80000000,0,2048,16,24]]}\n");
-        return true;
-    }
-    if (!strcmp(line, "RINGINFO?")) {
-        /* The ring reserves 192 KiB of SRAM; report what the heap kept. */
-        char h[96];
-        snprintf(h, sizeof(h), "RINGINFO %u %u %u %u\n", (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT),
-                 (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_8BIT), RING_BANKS, RING_THRESHOLD);
-        reply(h);
-        return true;
-    }
-    if (sscanf(line, "RING %u %u %c", &ms, &rate, &extra) == 2) {
-        c.mode = RING_MODE_STATS;
-        c.rate = rate;
-        c.duration_ms = ms;
-        tag = "RING";
-        if (rate != 0 && rate != 1 && rate != 6) {
-            reply("ERR rate\n");
-            return true;
-        }
-        if ((!ms && !usb) || ms > 86400000u) {
-            reply("ERR args\n");
-            return true;
-        }
-    } else if (sscanf(line, "RINGCAP %u %u %c", &units, &rate, &extra) == 2) {
-        c.mode = RING_MODE_CAPTURE;
-        c.rate = rate;
-        c.capture_units = units;
-        tag = "RINGCAP";
-        if (rate != 0 && rate != 1 && rate != 6) {
-            reply("ERR rate\n");
-            return true;
-        }
-        if (!units || units > RING_BANKS) {
-            reply("ERR args\n");
-            return true;
-        }
-    } else if (!strncmp(line, "SPEC ", 5) &&
-               (k = sscanf(line, "SPEC %u %u %u %u %u %u %u %c", &ms, &stride, &upf, &mode, &rate, &nfft,
-                           &sflag, &extra)) >= 4 &&
-               k <= 7) {
-        /* Optional 5th field: rate code 6 = 16, 1 = 40, 0 = 80 Msps (default 16). */
-        if (k == 4) rate = 6;
-        if (k < 6) nfft = 256;
-        if (!ring_capture_valid_nfft(nfft)) {
-            reply("ERR nfft\n");
-            return true;
-        }
-        if (rate != 0 && rate != 1 && rate != 6) {
-            reply("ERR rate\n");
-            return true;
-        }
-        c.mode = RING_MODE_SPEC;
-        c.rate = rate;
-        c.nfft = nfft;
-        c.duration_ms = ms;
-        c.stride = stride;
-        c.units_per_frame = upf;
-        c.max_hold = mode == 1;
-        c.stats = k >= 7 && sflag;
-        tag = "SPECEND";
-        if (!usb) {
-            reply("ERR transport\n");
-            return true;
-        }
-        if (!stride || stride > 64 || !upf || upf > 1000 || mode > 1 || sflag > 1 || ms > 86400000u) {
-            reply("ERR args\n");
-            return true;
-        }
-        snprintf(start_reply, sizeof(start_reply), "SPEC %u %u %u %u\n", nfft, ring_capture_rate_hz(rate),
-                 RING_THRESHOLD, frequency_mhz);
-    } else if (!strncmp(line, "IQS ", 4)) {
-        /* IQS ms dec bits rate [shift] [mode]: continuous decimated IQ (IQS1 frames).
-         * mode 0: FIR at 0 Hz IF; mode 2: +fs/4 shift first (LO tuned fs/4 below).
-         * Default shift scales the 15-bit FIR output to the requested bits. */
-        unsigned f[6];
-        int kk = burst_parse_uints(line + 4, f, 6);
-        if (kk < 4) {
-            reply("ERR args\n");
-            return true;
-        }
-        ms = f[0];
-        stride = f[1];
-        nfft = f[2];
-        rate = f[3];
-        upf = kk >= 5 ? f[4] : nfft < 15u ? 15u - nfft : 0u;
-        mode = kk >= 6 ? f[5] : 0;
-        if (mode != 0 && mode != 2) {
-            reply("ERR mode\n");
-            return true;
-        }
-        if (rate != 0 && rate != 1 && rate != 6) {
-            reply("ERR rate\n");
-            return true;
-        }
-        if (!usb) {
-            reply("ERR transport\n");
-            return true;
-        }
-        if (stride < 64 || stride > 1024 || (stride & (stride - 1)) ||
-            (nfft != 4 && nfft != 8 && nfft != 16) || upf > 24 || ms > 86400000u) {
-            reply("ERR args\n");
-            return true;
-        }
-        c.mode = RING_MODE_IQ;
-        c.rate = rate;
-        c.duration_ms = ms;
-        c.iq_dec = stride;
-        c.iq_bits = nfft;
-        c.iq_shift = upf;
-        c.iq_rot = mode == 2;
-        tag = "IQSEND";
-        snprintf(start_reply, sizeof(start_reply), "IQS %u %u %u %u %u %u\n", ring_capture_rate_hz(rate),
-                 stride, nfft, upf, mode, frequency_mhz);
-    } else
-        return false;
-    if (!ring_capture_init()) {
-        reply("ERR ring_memory\n");
-        return true;
-    }
-    ring_result_t r;
-    prepare_rx();
-    if (!gain_applied) {
-        reply("ERR gain\n");
-        return true;
-    }
-    if (start_reply[0]) reply(start_reply);
-    rx_filter_apply();
-    ring_capture_run(&c, &r);
-    rx_filter_restore();
-    if (c.mode == RING_MODE_CAPTURE && !r.status) ring_send_capture(&r, rate);
-    ring_report(tag, &r);
-    return true;
-}
-
-#define BURST_ID       "S3SDR"
-#define BURST_MAX_RATE 6
-#include "burst_commands.h"
-
-static void handle_command(char *line) {
-    if (burst_version_command(line)) return;
-    if (burst_gpio_command(line)) return;
-#ifdef FILTER_REGISTER_PROBE
-    if (filter_probe_command(line)) return;
-#endif
-#ifdef S3_RF_PROBE
-    if (dump_probe_command(line)) return;
-#endif
-    if (limits_command(line)) return;
-    if (gain_command(line)) return;
-    if (ring_command(line)) return;
-    if (burst_common_command(line)) return;
-    unsigned n;
-    unsigned rate __attribute__((unused)); /* only the diagnostic probes use it */
-    char extra;
-    if (!strcmp(line, "CAPS")) {
-        reply("CAPS VERSION GPIO UARTBAUD RXLIMITS SERIALLEASE "
-#if CONFIG_ESP_SDR_UART_ENABLED
-              "DUALSERIAL "
-#endif
-              "TUNEEXT RX40 RX16 LPFANA GAIN HWAGC "
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-              "SWAGC "
-#endif
-              "IQ8 RING SPEC SPECN SPECCAPS SPECSTAT DCT\n");
-    } else if (sscanf(line, "BANDWIDTH %u %c", &n, &extra) == 1 &&
-               (!n || (n >= RX_BANDWIDTH_MIN && n <= RX_BANDWIDTH_MAX))) {
-        rx_filter = rx_bandwidth_dcap(n);
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-        rx_filter_span_follow = false;
-#endif
-        reply("OK\n");
-    } else if (!strcmp(line, "LPF AUTO")) {
-        rx_filter = -1;
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-        rx_filter_span_follow = true;
-#endif
-        reply("OK\n");
-    } else if (sscanf(line, "LPF %u %c", &n, &extra) == 1 && n <= 63) {
-        rx_filter = n;
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-        rx_filter_span_follow = false;
-#endif
-        reply("OK\n");
-    } else if (!strcmp(line, "LPF?")) {
-        char answer[80];
-        snprintf(answer, sizeof(answer), "LPF %d %u %u\n", rx_filter, rom_chip_i2c_readReg(0x67, 0, 4) & 63,
-                 rom_chip_i2c_readReg(0x67, 0, 5) & 63);
-        reply(answer);
-    }
-#ifdef SAMPLE_RATE_PROBE
-    else if (sscanf(line, "RXPROBE %u %u %c", &n, &rate, &extra) == 2 && n < 2048 && rate < 8) {
-        probe_source = n;
-        probe_clock = rate;
-        probe_capture = true;
-        capture(16380, 0, 20);
-        probe_capture = false;
-    } else if (sscanf(line, "ADCCLOCK %u %c", &n, &extra) == 1 && n <= 4) {
-        probe_adc = n;
-        reply("OK\n");
-    } else if (!strcmp(line, "ADCCLOCK?")) {
-        char h[64];
-        snprintf(h, sizeof(h), "ADC %u\n", rom_chip_i2c_readReg(0x66, 0, 4));
-        reply(h);
-    }
-#endif
-    else
-        reply("ERR command\n");
-}
-
-void app_main(void) {
-    esp_log_level_set("*", ESP_LOG_NONE);
-#if CONFIG_ESP_SDR_WAVESHARE_AMOLED_206
-    waveshare_amoled_206_motor_off();
-#endif
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-    local_bins = heap_caps_calloc(M5_LOCAL_FFT_MAX, sizeof(*local_bins) + sizeof(*local_average_power_q6),
-                                  MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    ESP_ERROR_CHECK(local_bins ? ESP_OK : ESP_ERR_NO_MEM);
-    local_average_power_q6 = (uint16_t *)(local_bins + M5_LOCAL_FFT_MAX);
-    standalone_display_init();
-#endif
-    esp_err_t e = nvs_flash_init();
-    if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        e = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(e);
-    usb_serial_jtag_driver_config_t usb = {.tx_buffer_size = 8192, .rx_buffer_size = 8192};
-    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_NULL));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
-    ESP_ERROR_CHECK(esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE));
-    prepare_rx();
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-    (void)spectrum_fft_init_n(standalone_display_fft_points()); /* Prepare only the selected FFT tables. */
-#endif
-    esp_log_level_set("*", ESP_LOG_NONE);
-    /* USB may be unplugged when the host uses the UART bridge. */
-    (void)usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
-    ESP_ERROR_CHECK(usb_serial_jtag_driver_uninstall());
-    burst_serial_init();
-#if !CONFIG_ESP_SDR_M5STACK && !CONFIG_ESP_SDR_LILYGO && !CONFIG_ESP_SDR_ATS_MINI
-    (void)ring_capture_init();
-#endif
-    burst_serial_serve(handle_command);
-}
-
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-static bool spectrum_acquire(unsigned n, unsigned rate, const uint32_t **data, unsigned *elapsed) {
-    bool ok = acquire_iq(n, rate, data, elapsed);
-    if (ok && local_capture) local_capture_gain = (uint8_t)((*data)[0] >> 20);
-    return ok;
-}
-
-void burst_serial_idle(bool leased) {
-    static int64_t next_poll, next_frame, average_start;
-    static uint64_t frame_work_us;
-    static bool showing_pc;
-    static unsigned pc_mhz, snapshot_mhz, snapshot_rate, snapshot_fft, snapshot_average_target;
-    static unsigned cpu_percent, average_count, average_slot, average_gain;
-    static unsigned frame_iq_peak;
-    static unsigned agc_release_streak;
-    static uint32_t agc_peak_q8;
-    static bool agc_peak_ready;
-    static bool agc_was_enabled;
-    uint8_t *bins = local_bins;
-    uint16_t *average_power_q6 = local_average_power_q6;
-    static const uint16_t log_add_q6[] = {
-        385, 354, 325, 298, 272, 248, 226, 205, 186, 169, 153, 138, 125, 112, 101, 91, 82, 73, 66, 59,
-        53, 47, 42, 38, 34, 30, 27, 24, 22, 19, 17, 15, 14, 12, 11, 10, 9, 8, 7, 6,
-        6, 5, 4, 4, 3, 3, 3, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
-        1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-    };
-    static const uint16_t log_count_q6[M5_LOCAL_AVERAGE_MAX + 1] = {
-        0, 0, 385, 611, 771, 895, 996, 1082, 1156, 1221, 1280, 1333, 1381, 1426, 1467, 1505, 1541,
-    };
-    int64_t now = esp_timer_get_time();
-    if (now < next_poll) return;
-    next_poll = now + 2000;
-    unsigned mhz = standalone_display_poll(frequency_mhz, leased);
-    if (mhz != frequency_mhz) {
-        frequency_mhz = mhz;
-        rx_ready = false;
-        prepare_rx();
-    }
-    bool agc_enabled = gain_mode == GAIN_SOFTWARE;
-    if (agc_enabled != agc_was_enabled) {
-        agc_was_enabled = agc_enabled;
-        agc_peak_ready = false;
-        agc_release_streak = 0;
-    }
-#if CONFIG_ESP_SDR_M5STACK || CONFIG_ESP_SDR_LILYGO || CONFIG_ESP_SDR_ATS_MINI
-    if (rx_filter_span_follow) rx_filter = rx_bandwidth_dcap(standalone_display_span());
-#endif
-    if (leased) {
-        if (!showing_pc || pc_mhz != frequency_mhz) {
-            standalone_display_set_gain_index(gain_code);
-            standalone_display_draw(frequency_mhz, bins, standalone_display_fft_points(), true, true, cpu_percent);
-        }
-        showing_pc = true;
-        pc_mhz = frequency_mhz;
-        return;
-    }
-    if (showing_pc) {
-        showing_pc = false;
-        agc_peak_ready = false;
-        agc_release_streak = 0;
-        frame_iq_peak = 0;
-        spectrum_snapshot_reset_dc();
-        average_count = average_slot = 0;
-        frame_work_us = 0;
-        average_start = 0;
-    }
-    unsigned rate = standalone_display_rate();
-    unsigned fft_points = standalone_display_fft_points();
-    unsigned average_target = standalone_display_average_count();
-    if (snapshot_mhz != frequency_mhz || snapshot_rate != rate || snapshot_fft != fft_points ||
-        snapshot_average_target != average_target) {
-        spectrum_snapshot_reset_dc();
-        snapshot_mhz = frequency_mhz;
-        snapshot_rate = rate;
-        snapshot_fft = fft_points;
-        snapshot_average_target = average_target;
-        agc_peak_ready = false;
-        agc_release_streak = 0;
-        frame_iq_peak = 0;
-        average_count = average_slot = 0;
-        frame_work_us = 0;
-        average_start = 0;
-    }
-    now = esp_timer_get_time();
-    if (!average_start) {
-        average_start = now;
-        next_frame = now + 100000;
-    }
-    if (now < next_frame && average_slot < average_target) {
-        uint64_t due_slots = (uint64_t)(now - average_start) * average_target * 2 / 100000;
-        if (due_slots) {
-            unsigned due_slot = (unsigned)((due_slots - 1) / 2);
-            if (due_slot >= average_target) due_slot = average_target - 1;
-            if (due_slot >= average_slot) {
-                average_slot = due_slot + 1;
-                int64_t work_start = esp_timer_get_time();
-                local_capture = true;
-                unsigned iq_peak = 0;
-                bool captured = spectrum_snapshot_inplace_peak(rate, fft_points, spectrum_acquire, bins,
-                                                               (int16_t *)IQ_BUFFER, &iq_peak);
-                local_capture = false;
-                int64_t work_end = esp_timer_get_time();
-                frame_work_us += (uint64_t)(work_end - work_start);
-                if (captured) {
-                    if (iq_peak > frame_iq_peak) frame_iq_peak = iq_peak;
-                    /* Do not mix FFT frames captured at different PHY gain indices. */
-                    if (average_count && average_gain != gain_code) average_count = 0;
-                    if (!average_count) average_gain = gain_code;
-                    if (!average_count) {
-                        for (unsigned j = 0; j < fft_points; j++) average_power_q6[j] = bins[j] << 6;
-                    } else {
-                        for (unsigned j = 0; j < fft_points; j++) {
-                            unsigned value = bins[j] << 6, sum = average_power_q6[j];
-                            if (!value) continue;
-                            if (!sum) {
-                                average_power_q6[j] = value;
-                                continue;
-                            }
-                            unsigned high = sum > value ? sum : value, low = sum > value ? value : sum;
-                            unsigned difference = (high - low + 32) >> 6;
-                            unsigned correction = difference < sizeof(log_add_q6) / sizeof(log_add_q6[0])
-                                                      ? log_add_q6[difference] : 0;
-                            average_power_q6[j] = high + correction;
-                        }
-                    }
-                    average_count++;
-                }
-            }
-        }
-    }
-    now = esp_timer_get_time();
-    if (now < next_frame) return;
-    bool valid = average_count != 0;
-    if (valid) {
-        unsigned normalize = log_count_q6[average_count];
-        for (unsigned j = 0; j < fft_points; j++) {
-            unsigned sum = average_power_q6[j];
-            unsigned mean = sum > normalize ? (sum - normalize + 32) >> 6 : 0;
-            bins[j] = mean > 255 ? 255 : (uint8_t)mean;
-        }
-    }
-    int64_t draw_start = esp_timer_get_time();
-    standalone_display_set_gain_index(gain_code);
-    standalone_display_set_density_context(local_capture_gain, rx_filter, ring_capture_dc_mode, average_count);
-    standalone_display_draw(frequency_mhz, bins, fft_points, false, valid, cpu_percent);
-    int64_t draw_end = esp_timer_get_time();
-    frame_work_us += (uint64_t)(draw_end - draw_start);
-    int64_t frame_end = draw_end;
-    if (gain_mode == GAIN_SOFTWARE && valid && frame_iq_peak) {
-        int64_t agc_start = esp_timer_get_time();
-        unsigned peak = software_agc_smooth_peak(frame_iq_peak, &agc_peak_q8, &agc_peak_ready);
-        unsigned next_gain = software_agc_next_gain(peak, gain_code, GAIN_MIN, gain_max(), &agc_release_streak);
-        if (next_gain != gain_code) {
-            gain_code = next_gain;
-            gain_reconfigure();
-            spectrum_snapshot_reset_dc();
-        }
-        frame_end = esp_timer_get_time();
-        frame_work_us += (uint64_t)(frame_end - agc_start);
-    }
-    frame_iq_peak = 0;
-    uint64_t elapsed_us = (uint64_t)(frame_end - average_start);
-    unsigned frame_load = elapsed_us ? (unsigned)(frame_work_us * 100 / elapsed_us) : 100;
-    if (frame_load > 100) frame_load = 100;
-    cpu_percent = (cpu_percent * 3 + frame_load + 2) / 4;
-    average_count = average_slot = 0;
-    frame_work_us = 0;
-    average_start = frame_end;
-    next_frame = frame_end + 100000;
-}
-#endif
+K	˜YØ×Ü™[X\ÙWÜİ™XZÊNÂˆYˆ
+™^ÙØZ[ˆOHØZ[—ØÛÙJHÂˆØZ[—ØÛÙHH™^ÙØZ[ÂˆØZ[—Ü™XÛÛ™šYİ\™J
+NÂˆÜXİ[WÜÛ˜\ÚİÜ™\Ù]ÙÊ
+NÂˆBˆœ˜[YWÙ[™H\Üİ[Y\—ÙÙ]İ[YJ
+NÂˆœ˜[YWİÛÜš×İ\È
+ÏH
+Z[İ
+Jœ˜[YWÙ[™HYØ×Üİ\
+NÂˆBˆœ˜[YWÚ\WÜXZÈHÂˆZ[İ[\ÙYİ\ÈH
+Z[İ
+Jœ˜[YWÙ[™H]™\˜YÙWÜİ\
+NÂˆ[œÚYÛ™Yœ˜[YWÛØYH[\ÙYİ\ÈÈ
+[œÚYÛ™Y
+Jœ˜[YWİÛÜš×İ\È
+ˆLÈ[\ÙYİ\ÊHˆLÂˆYˆ
+œ˜[YWÛØYˆL
+Hœ˜[YWÛØYHLÂˆÜWÜ\˜Ù[H
+ÜWÜ\˜Ù[
+ˆÈ
+Èœ˜[YWÛØY
+ÈŠHÈÂˆ]™\˜YÙWØÛİ[H]™\˜YÙWÜÛİHÂˆœ˜[YWİÛÜš×İ\ÈHÂˆ]™\˜YÙWÜİ\Hœ˜[YWÙ[™Âˆ™^Ùœ˜[YHHœ˜[YWÙ[™
+ÈLÂŸBˆÙ[™Y‚

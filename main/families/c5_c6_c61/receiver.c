@@ -1,413 +1,1 @@
-/* Shared ESP32-C5/C6/C61 burst receiver. Chip differences: target-selected chip.h. */
-#include <inttypes.h>
-#include <stdbool.h>
-#include <stdio.h>
-#include <string.h>
-#include "driver/usb_serial_jtag.h"
-#include "esp_cpu.h"
-#include "esp_event.h"
-#include "esp_log.h"
-#include "esp_phy_cert_test.h"
-#include "esp_rom_crc.h"
-#include "esp_rom_sys.h"
-#include "esp_timer.h"
-#include "esp_wifi.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "heap_memory_layout.h"
-#include "nvs_flash.h"
-#include "soc/soc.h"
-#include "riscv/rv_utils.h"
-#include "hal/usb_serial_jtag_ll.h"
-
-#ifndef CONFIG_IDF_TARGET_ESP32C6
-#define CONFIG_IDF_TARGET_ESP32C6 0
-#endif
-#include "chip.h"
-#include "burst_serial.h"
-#include "burst_gpio.h"
-#include "burst_version.h"
-#include "spectrum.h"
-#if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
-#include "ring_capture.h"
-#endif
-#include "rx_tuning.h"
-#include "rx_recalibration.h"
-extern void phy_stop_tx_tone(unsigned);
-extern void phy_pbus_workmode(void);
-extern void phy_pbus_xpd_rx_on(unsigned);
-extern void phy_pbus_xpd_tx_off(void);
-extern void phy_set_rxclk_en(unsigned);
-extern void phy_chip_set_chan(unsigned, unsigned);
-extern void phy_rx_filter_mode(unsigned);
-static unsigned frequency_mhz = 2412;
-static bool rx_ready;
-#if CONFIG_IDF_TARGET_ESP32C5
-static unsigned rx_channel_mode;
-#endif
-#if !CONFIG_IDF_TARGET_ESP32C6
-static int rx_filter = -1; /* -1 restores the PHY-calibrated automatic mode. */
-#endif
-static int rx_analog_filter = -1;
-#if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
-#define RX_FILTER_REG 4u
-#else
-#define RX_FILTER_REG 6u
-#endif
-extern unsigned phy_chip_i2c_readReg(unsigned, unsigned, unsigned);
-extern void phy_i2c_writeReg(unsigned, unsigned, unsigned, unsigned);
-/* RX-only analog capacitance. Preserve PHY calibration between snapshots,
- * across retunes; zero is the widest tested code, not bypass. */
-static void rx_analog_apply(unsigned saved[2]) {
-    for (unsigned j = 0; j < 2; j++) {
-        saved[j] = phy_chip_i2c_readReg(0x67, 1, RX_FILTER_REG + j);
-        if (rx_analog_filter >= 0)
-            phy_i2c_writeReg(0x67, 1, RX_FILTER_REG + j, (saved[j] & ~63u) | (unsigned)rx_analog_filter);
-    }
-}
-static void rx_analog_restore(const unsigned saved[2]) {
-    if (rx_analog_filter >= 0)
-        for (unsigned j = 0; j < 2; j++) phy_i2c_writeReg(0x67, 1, RX_FILTER_REG + j, saved[j]);
-}
-
-/* Required by the stock RF test archive; no shell is exposed. */
-int cmd_parse(char *cmd, char *name, int *argc, char **argv) {
-    (void)cmd;
-    (void)name;
-    (void)argc;
-    (void)argv;
-    return -1;
-}
-#define send_bytes burst_serial_send
-static void reply(const char *s) {
-    (void)send_bytes(s, strlen(s));
-}
-#include "burst_gain.h"
-#include "burst_limits.h"
-
-static void prepare_rx(void) {
-    static unsigned calibrated_mhz;
-    if (rx_ready && !rx_recalibration_stale()) return;
-#if CONFIG_IDF_TARGET_ESP32C61
-    burst_gain_mirror(-1);
-    if (gain_defaults_saved) {
-        REG_WRITE(0x600a7094u, gain_init_saved);
-        REG_WRITE(0x600a713cu, gain_threshold_saved);
-        gain_defaults_saved = false;
-    }
-#endif
-    if (calibrated_mhz != frequency_mhz || rx_recalibration_stale()) {
-        rx_recalibrate(frequency_mhz);
-        calibrated_mhz = frequency_mhz;
-    }
-#if CONFIG_IDF_TARGET_ESP32C5
-    phy_chip_set_chan(frequency_mhz, rx_channel_mode);
-#else
-    phy_chip_set_chan(frequency_mhz, 0);
-#endif
-    phy_stop_tx_tone(1);
-    phy_pbus_workmode();
-    phy_pbus_xpd_tx_off();
-    phy_pbus_xpd_rx_on(1);
-    phy_set_rxclk_en(1);
-#if !CONFIG_IDF_TARGET_ESP32C6
-    if (rx_filter >= 0) phy_rx_filter_mode((unsigned)rx_filter);
-#endif
-    gain_apply();
-#if CONFIG_IDF_TARGET_ESP32C6
-    rx_lo_select(rx_lo_plan(frequency_mhz).alternate);
-    esp_rom_delay_us(3000);
-#endif
-    rx_ready = true;
-}
-#include "filter_probe.h"
-
-#include "burst_capture.h"
-#if defined(SAMPLE_RATE_PROBE) && CONFIG_IDF_TARGET_ESP32C5
-/* Volatile, bounded dump-clock/source investigation; excluded from releases. */
-static unsigned probe_source, probe_clock, probe_adc = 4;
-extern void phy_adc_rate_set(unsigned);
-extern unsigned phy_chip_i2c_readReg(unsigned, unsigned, unsigned);
-extern void phy_i2c_writeReg(unsigned, unsigned, unsigned, unsigned);
-static bool probe_capture;
-#endif
-static bool acquire_iq(unsigned n, unsigned divider, unsigned *capture_us) {
-#if CONFIG_IDF_TARGET_ESP32C6
-    if (divider != 0 && divider != 1 && divider != 6) {
-        reply("ERR rate\n");
-        return false;
-    }
-#endif
-    prepare_rx();
-
-    for (unsigned j = 0; j < n; j++) IQ_BUFFER[j] = 0xa5a0055au;
-    for (unsigned j = 0; j < 4; j++) IQ_BUFFER[n + j] = 0x5a5aa5a5u ^ j;
-    unsigned analog_saved[2];
-    rx_analog_apply(analog_saved);
-    uint32_t owner = REG_READ(SRAM_OWNER_REG);
-#if defined(SAMPLE_RATE_PROBE) && CONFIG_IDF_TARGET_ESP32C5
-    unsigned adc_saved = phy_chip_i2c_readReg(0x66, 0, 4);
-    uint32_t adc_digital_saved = REG_READ(0x600a0448);
-    if (probe_adc < 2) phy_adc_rate_set(probe_adc);
-#endif
-    bool done = true;
-    int64_t start = esp_timer_get_time();
-    /* Vendor selector 0 maps to raw source 15 and pulses the software trigger.
-     * In particular, do NOT set CTRL bit 17 as in the C61 continuous backend:
-     * on this C5 it produced only a short, incomplete snapshot. */
-#if defined(SAMPLE_RATE_PROBE) && CONFIG_IDF_TARGET_ESP32C5
-    if (probe_capture && probe_source > 0) {
-        /* Seed stock packing/clock setup, then bounded raw-source capture. */
-        adctrig(255, 0, 0, probe_clock * 2u, 0, 0, 0, 0, 0);
-        for (unsigned j = 0; j < n; j++) IQ_BUFFER[j] = 0xa5a0055au;
-        uint32_t mode = REG_READ(0x600a9008);
-        REG_WRITE(0x600a9008, (mode & ~0x001e0000u) | ((probe_source - 1) << 17));
-        REG_WRITE(SRAM_OWNER_REG, (owner & ~0xf00u) | 0x10200u);
-        uint32_t ctrl = 0x80000000u | n;
-        REG_WRITE(0x600a9004, ctrl);
-        REG_WRITE(0x600a9004, ctrl | (1u << 19));
-        REG_WRITE(0x600a9004, ctrl);
-        int64_t wait_start = esp_timer_get_time();
-        while (!(REG_READ(0x600a9004) & (1u << 22)) && esp_timer_get_time() - wait_start < 20000) {}
-        REG_WRITE(0x600a9004, 0);
-        REG_WRITE(0x600a9008, mode);
-    } else
-        done = stock_capture(n, probe_capture ? probe_clock : divider);
-#else
-    done = stock_capture(n, divider);
-#endif
-    uint32_t elapsed = (uint32_t)(esp_timer_get_time() - start);
-#if defined(SAMPLE_RATE_PROBE) && CONFIG_IDF_TARGET_ESP32C5
-    if (probe_adc < 2) {
-        phy_i2c_writeReg(0x66, 0, 4, adc_saved);
-        REG_WRITE(0x600a0448, adc_digital_saved);
-    }
-#endif
-    REG_WRITE(SRAM_OWNER_REG, owner);
-    rx_analog_restore(analog_saved);
-    if (!done) {
-        reply("ERR capture_timeout\n");
-        return false;
-    }
-    for (unsigned j = 0; j < n; j++) {
-        if (IQ_BUFFER[j] == 0xa5a0055au) {
-            reply("ERR capture_timeout\n");
-            return false;
-        }
-    }
-    for (unsigned j = 0; j < 4; j++) {
-        if (IQ_BUFFER[n + j] != (0x5a5aa5a5u ^ j)) {
-            reply("ERR capture_overrun\n");
-            return false;
-        }
-    }
-    *capture_us = elapsed;
-    return true;
-}
-
-static bool spectrum_acquire(unsigned n, unsigned rate, const uint32_t **data, unsigned *elapsed) {
-    bool ok = acquire_iq(n, rate, elapsed);
-    *data = IQ_BUFFER;
-    return ok;
-}
-
-#include "ring_probe.h"
-
-static bool capture(unsigned n, unsigned divider, unsigned format) {
-    unsigned elapsed;
-    if (!acquire_iq(n, divider, &elapsed)) return false;
-    return burst_send_capture(n, format, elapsed);
-}
-
-#if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
-static bool ring_test(const char *line) {
-    unsigned ms, rate, stride = 1, upf = 1, det = 0, n = 256, stats = 0;
-    char extra;
-    int fields =
-        sscanf(line, "SPEC %u %u %u %u %u %u %u %c", &ms, &stride, &upf, &det, &rate, &n, &stats, &extra);
-    bool spec = fields == 6 || fields == 7;
-    if (spec && (n != 256 || burst_serial_port() == BURST_SERIAL_UART)) return false;
-#ifdef RING_PROBE
-    if (!spec)
-        spec =
-            sscanf(line, "RINGSPEC %u %u %u %u %u %u %c", &ms, &stride, &upf, &det, &rate, &n, &extra) == 6;
-    if (!spec && sscanf(line, "RINGTEST %u %u %c", &ms, &rate, &extra) != 2) return false;
-#else
-    if (!spec) return false;
-#endif
-    if (ms > 86400000u || !ring_capture_rate_hz(rate) || !stride || !upf || det > 1 || stats > 1 ||
-        stride > 64 || upf > 1000 || n != 256) {
-        reply("ERR spec_args\n");
-        return true;
-    }
-    if (spec) {
-        ring_capture_init();
-        char h[80];
-        snprintf(h, sizeof(h), "SPEC %u %u %u %u\n", n, ring_capture_rate_hz(rate), RING_THRESHOLD,
-                 frequency_mhz);
-        reply(h);
-    }
-    prepare_rx();
-    unsigned saved[2];
-    rx_analog_apply(saved);
-    ring_config_t cfg = {.mode = spec ? RING_MODE_SPEC : RING_MODE_STATS,
-                         .rate = rate,
-                         .duration_ms = ms,
-                         .nfft = n,
-                         .stride = stride,
-                         .units_per_frame = upf,
-                         .max_hold = det == 1,
-                         .stats = stats != 0};
-    ring_result_t r;
-    ring_capture_run(&cfg, &r);
-    rx_analog_restore(saved);
-    char h[200];
-    snprintf(h, sizeof(h), "%s %u %u %u %llu %llu %u %u %u %u %u %u %u\n", spec ? "SPECEND" : "RINGTEST",
-             (unsigned)r.status, (unsigned)r.detail, (unsigned)r.units, (unsigned long long)r.pairs,
-             (unsigned long long)r.elapsed_us, (unsigned)r.late_max, (unsigned)r.work_max, (unsigned)r.frames,
-             (unsigned)r.drops, (unsigned)r.abandoned, (unsigned)r.ffts, r.stopped_by_host);
-    reply(h);
-    return true;
-}
-#endif
-
-static void handle_command(char *line);
-
-void app_main(void) {
-
-    esp_log_level_set("*", ESP_LOG_NONE);
-    esp_err_t e = nvs_flash_init();
-    if (e == ESP_ERR_NVS_NO_FREE_PAGES || e == ESP_ERR_NVS_NEW_VERSION_FOUND) {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        e = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(e);
-    usb_serial_jtag_driver_config_t usb = {.tx_buffer_size = 512, .rx_buffer_size = 512};
-    ESP_ERROR_CHECK(usb_serial_jtag_driver_install(&usb));
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-#if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
-    cfg.static_rx_buf_num = 4;
-#endif
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_NULL));
-    ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_ERROR_CHECK(esp_wifi_set_promiscuous(true));
-    ESP_ERROR_CHECK(esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE));
-    prepare_rx();
-    esp_log_level_set("*", ESP_LOG_NONE);
-    (void)usb_serial_jtag_wait_tx_done(pdMS_TO_TICKS(100));
-    ESP_ERROR_CHECK(usb_serial_jtag_driver_uninstall());
-    burst_serial_init();
-    burst_serial_serve(handle_command);
-}
-
-#define BURST_MAX_RATE (CONFIG_IDF_TARGET_ESP32C6 ? 6 : 5)
-#include "burst_commands.h"
-
-static void handle_command(char *line) {
-    if (burst_version_command(line)) return;
-    if (burst_gpio_command(line)) return;
-#ifdef RING_PROBE
-    if (ring_probe_command(line)) return;
-#endif
-#if CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
-    if (ring_test(line)) return;
-#endif
-    if (spectrum_command(line, frequency_mhz, spectrum_acquire)) return;
-#ifdef FILTER_REGISTER_PROBE
-    if (filter_probe_command(line)) return;
-#endif
-    if (limits_command(line)) return;
-    if (gain_command(line)) return;
-    if (burst_common_command(line)) return;
-    unsigned n;
-    unsigned rate __attribute__((unused)); /* only the diagnostic probes use it */
-    char extra;
-    if (!strcmp(line, "CAPS")) {
-        reply(
-            "CAPS VERSION GPIO SPEC SPECN SPECCAPS SPECSTAT DCT UARTBAUD RXLIMITS GAIN HWAGC IQ8 SERIALLEASE"
-            " TUNEEXT"
-#if CONFIG_IDF_TARGET_ESP32C6
-            " RX40 RX16"
-#else
-            " LPF LPF12"
-#endif
-            " ALPF"
-#if CONFIG_ESP_SDR_UART_ENABLED
-            " DUALSERIAL"
-#endif
-            "\n");
-    }
-#if CONFIG_IDF_TARGET_ESP32C5 || CONFIG_IDF_TARGET_ESP32C61 || CONFIG_IDF_TARGET_ESP32C6
-    else if (sscanf(line, "BANDWIDTH %u %c", &n, &extra) == 1 &&
-             (!n || (n >= RX_BANDWIDTH_MIN && n <= RX_BANDWIDTH_MAX))) {
-        rx_analog_filter = rx_bandwidth_dcap(n);
-#if CONFIG_IDF_TARGET_ESP32C5
-        unsigned mode = rx_bandwidth_phy_mode(n);
-        if (mode != rx_channel_mode) {
-            rx_channel_mode = mode;
-            rx_ready = false;
-            prepare_rx();
-        }
-#endif
-        reply("OK\n");
-    }
-#endif
-    else if (!strcmp(line, "ALPF AUTO")) {
-        rx_analog_filter = -1;
-        reply("OK\n");
-    } else if (sscanf(line, "ALPF %u %c", &n, &extra) == 1 && n <= 63) {
-        rx_analog_filter = (int)n;
-        reply("OK\n");
-    } else if (!strcmp(line, "ALPF?")) {
-        prepare_rx();
-        char answer[64];
-        snprintf(answer, sizeof(answer), "ALPF %d %u %u\n", rx_analog_filter,
-                 phy_chip_i2c_readReg(0x67, 1, RX_FILTER_REG),
-                 phy_chip_i2c_readReg(0x67, 1, RX_FILTER_REG + 1));
-        reply(answer);
-    }
-#if !CONFIG_IDF_TARGET_ESP32C6
-    else if (!strcmp(line, "LPF AUTO")) {
-        rx_filter = -1;
-        rx_ready = false;
-        prepare_rx();
-        reply("OK\n");
-    } else if (sscanf(line, "LPF %u %c", &n, &extra) == 1 && (n == 0 || n == 4 || n == 8 || n == 12)) {
-        rx_filter = (int)n;
-        rx_ready = false;
-        prepare_rx();
-        reply("OK\n");
-    } else if (!strcmp(line, "LPF?")) {
-        char answer[64];
-        snprintf(answer, sizeof(answer), "LPF %d %u\n", rx_filter,
-                 (unsigned)((REG_READ(0x600a0430) >> 18) & 15));
-        reply(answer);
-    }
-#endif
-#if defined(C5_TUNE_PROBE) && CONFIG_IDF_TARGET_ESP32C5
-    else if (sscanf(line, "FREQEX %u %c", &n, &extra) == 1 && n >= 100 && n <= 7500) {
-        frequency_mhz = n;
-        rx_ready = false;
-        prepare_rx();
-        reply("OK\n");
-    }
-#endif
-#if defined(SAMPLE_RATE_PROBE) && CONFIG_IDF_TARGET_ESP32C5
-    else if (sscanf(line, "RXPROBE %u %u %c", &n, &rate, &extra) == 2 && n < 17 && rate < 8) {
-        probe_source = n;
-        probe_clock = rate;
-        probe_capture = true;
-        capture(16380, 0, 20);
-        probe_capture = false;
-    } else if (sscanf(line, "ADCCLOCK %u %c", &n, &extra) == 1 && (n < 2 || n == 4)) {
-        probe_adc = n;
-        reply("OK\n");
-    }
-#endif
-    else
-        reply("ERR command\n");
-}
+YªçŠx-®éÜj×¢ëiºÚ+Š§j[h‘éÜ¢éíç5N‹Z–‹­¦ëeŠw¬Ô¼¨M¡…É•M@ÌÈµÔ½Ø½ØÄ‰ÕÉÍÐÉ••¥Ù•È¸¡¥À‘¥™™•É•¹•ÌèÑ…É•ÐµÍ•±•Ñ•¡¥À¹ ¸€¨¼(¥¹±Õ‘”€ñ¥¹ÑÑåÁ•Ì¹ ø(¥¹±Õ‘”€ñÍÑ‘‰½½°¹ ø(¥¹±Õ‘”€ñÍÑ‘¥¼¹ ø(¥¹±Õ‘”€ñÍÑÉ¥¹œ¹ ø(¥¹±Õ‘”€‰‘É¥Ù•È½ÕÍ‰}Í•É¥…±}©Ñ…œ¹ ˆ(¥¹±Õ‘”€‰•ÍÁ}ÁÔ¹ ˆ(¥¹±Õ‘”€‰•ÍÁ}•Ù•¹Ð¹ ˆ(¥¹±Õ‘”€‰•ÍÁ}±½œ¹ ˆ(¥¹±Õ‘”€‰•ÍÁ}Á¡å}•ÉÑ}Ñ•ÍÐ¹ ˆ(¥¹±Õ‘”€‰•ÍÁ}É½µ}ÉŒ¹ ˆ(¥¹±Õ‘”€‰•ÍÁ}É½µ}ÍåÌ¹ ˆ(¥¹±Õ‘”€‰•ÍÁ}Ñ¥µ•È¹ ˆ(¥¹±Õ‘”€‰•ÍÁ}Ý¥™¤¹ ˆ(¥¹±Õ‘”€‰™É••ÉÑ½Ì½É••IQ=L¹ ˆ(¥¹±Õ‘”€‰™É••ÉÑ½Ì½Ñ…Í¬¹ ˆ(¥¹±Õ‘”€‰¡•…Á}µ•µ½Éå}±…å½ÕÐ¹ ˆ(¥¹±Õ‘”€‰¹ÙÍ}™±…Í ¹ ˆ(¥¹±Õ‘”€‰Í½Œ½Í½Œ¹ ˆ(¥¹±Õ‘”€‰É¥ÍØ½ÉÙ}ÕÑ¥±Ì¹ ˆ(¥¹±Õ‘”€‰¡…°½ÕÍ‰}Í•É¥…±}©Ñ…}±°¹ ˆ((¥™¹‘•˜=9%}%}QIQ}M@ÌÉØ(‘•™¥¹”=9%}%}QIQ}M@ÌÉØ€À(•¹‘¥˜(¥¹±Õ‘”€‰¡¥À¹ ˆ(¥¹±Õ‘”€‰‰ÕÉÍÑ}Í•É¥…°¹ ˆ(¥¹±Õ‘”€‰‰ÕÉÍÑ}Á¥¼¹ ˆ(¥¹±Õ‘”€‰‰ÕÉÍÑ}Ù•ÉÍ¥½¸¹ ˆ(¥¹±Õ‘”€‰ÍÁ•ÑÉÕ´¹ ˆ(¥˜=9%}%}QIQ}M@ÌÉØÄñð=9%}%}QIQ}M@ÌÉØ(¥¹±Õ‘”€‰É¥¹}…ÁÑÕÉ”¹ ˆ(•¹‘¥˜(¥¹±Õ‘”€‰Éá}ÑÕ¹¥¹œ¹ ˆ(¥¹±Õ‘”€‰Éá}É•…±¥‰É…Ñ¥½¸¹ ˆ(¥˜=9%}%}QIQ}M@ÌÉÔñð=9%}%}QIQ}M@ÌÉØÄ(¥¹±Õ‘”€‰•ÍÁ}ÁÉ¥Ù…Ñ”½•ÍÁ}µ½‘•µ}±½¬¹ ˆ(•¹‘¥˜)•áÑ•É¸Ù½¥Á¡å}ÍÑ½Á}Ñá}Ñ½¹”¡Õ¹Í¥¹•¤ì)•áÑ•É¸Ù½¥Á¡å}Á‰ÕÍ}Ý½É­µ½‘”¡Ù½¥¤ì)•áÑ•É¸Ù½¥Á¡å}Á‰ÕÍ}áÁ‘}Éá}½¸¡Õ¹Í¥¹•¤ì)•áÑ•É¸Ù½¥Á¡å}Á‰ÕÍ}áÁ‘}Ñá}½™˜¡Ù½¥¤ì)•áÑ•É¸Ù½¥Á¡å}Í•Ñ}Éá±­}•¸¡Õ¹Í¥¹•¤ì)•áÑ•É¸Ù½¥Á¡å}¡¥Á}Í•Ñ}¡…¸¡Õ¹Í¥¹•°Õ¹Í¥¹•¤ì)•áÑ•É¸Ù½¥Á¡å}Éá}™¥±Ñ•É}µ½‘”¡Õ¹Í¥¹•¤ì)ÍÑ…Ñ¥ŒÕ¹Í¥¹•™É•ÅÕ•¹å}µ¡è€ô€ÈÐÄÈì)ÍÑ…Ñ¥Œ‰½½°Éá}É•…‘äì(¥˜=9%}%}QIQ}M@ÌÉÔ)ÍÑ…Ñ¥ŒÕ¹Í¥¹•Éá}¡…¹¹•±}µ½‘”ì(•¹‘¥˜(¥˜€…=9%}%}QIQ}M@ÌÉØ)ÍÑ…Ñ¥Œ¥¹ÐÉá}™¥±Ñ•È€ô€´Äì€¼¨€´ÄÉ•ÍÑ½É•ÌÑ¡”A!dµ…±¥‰É…Ñ•…ÕÑ½µ…Ñ¥Œµ½‘”¸€¨¼(•¹‘¥˜)ÍÑ…Ñ¥Œ¥¹ÐÉá}…¹…±½}™¥±Ñ•È€ô€´Äì(¥˜=9%}%}QIQ}M@ÌÉØÄñð=9%}%}QIQ}M@ÌÉØ(‘•™¥¹”Ia}%1QI}I€ÑÔ(•±Í”(‘•™¥¹”Ia}%1QI}I€ÙÔ(•¹‘¥˜)•áÑ•É¸Õ¹Í¥¹•Á¡å}¡¥Á}¤É}É•…‘I•œ¡Õ¹Í¥¹•°Õ¹Í¥¹•°Õ¹Í¥¹•¤ì)•áÑ•É¸Ù½¥Á¡å}¤É}ÝÉ¥Ñ•I•œ¡Õ¹Í¥¹•°Õ¹Í¥¹•°Õ¹Í¥¹•°Õ¹Í¥¹•¤ì(¼¨I`µ½¹±ä…¹…±½œ…Á…¥Ñ…¹”¸AÉ•Í•ÉÙ”A!d…±¥‰É…Ñ¥½¸‰•ÑÝ••¸Í¹…ÁÍ¡½ÑÌ°(€¨…É½ÍÌÉ•ÑÕ¹•Ììé•É¼¥ÌÑ¡”Ý¥‘•ÍÐÑ•ÍÑ•½‘”°¹½Ð‰åÁ…ÍÌ¸€¨¼)ÍÑ…Ñ¥ŒÙ½¥Éá}…¹…±½}…ÁÁ±ä¡Õ¹Í¥¹•Í…Ù•‘lÉt¤ì(€€€™½È€¡Õ¹Í¥¹•¨€ô€Àì¨€ð€Èì¨¬¬¤ì(€€€€€€€Í…Ù•‘m©t€ôÁ¡å}¡¥Á}¤É}É•…‘I•œ ÁàØÜ°€Ä°Ia}%1QI}I€¬¨¤ì(€€€€€€€¥˜€¡Éá}…¹…±½}™¥±Ñ•È€øô€À¤(€€€€€€€€€€€Á¡å}¤É}ÝÉ¥Ñ•I•œ ÁàØÜ°€Ä°Ia}%1QI}I€¬¨°€¡Í…Ù•‘m©t€˜øØÍÔ¤ð€¡Õ¹Í¥¹•¥Éá}…¹…±½}™¥±Ñ•È¤ì(€€€ô)ô)ÍÑ…Ñ¥ŒÙ½¥Éá}…¹…±½}É•ÍÑ½É”¡½¹ÍÐÕ¹Í¥¹•Í…Ù•‘lÉt¤ì(€€€¥˜€¡Éá}…¹…±½}™¥±Ñ•È€øô€À¤(€€€€€€€™½È€¡Õ¹Í¥¹•¨€ô€Àì¨€ð€Èì¨¬¬¤Á¡å}¤É}ÝÉ¥Ñ•I•œ ÁàØÜ°€Ä°Ia}%1QI}I€¬¨°Í…Ù•‘m©t¤ì)ô((¼¨I•ÅÕ¥É•‰äÑ¡”ÍÑ½¬IÑ•ÍÐ…É¡¥Ù”ì¹¼Í¡•±°¥Ì•áÁ½Í•¸€¨¼)¥¹Ðµ‘}Á…ÉÍ”¡¡…È€©µ°¡…È€©¹…µ”°¥¹Ð€©…ÉŒ°¡…È€¨©…ÉØ¤ì(€€€€¡Ù½¥¥µì(€€€€¡Ù½¥¥¹…µ”ì(€€€€¡Ù½¥¥…ÉŒì(€€€€¡Ù½¥¥…ÉØì(€€€É•ÑÕÉ¸€´Äì)ô(‘•™¥¹”Í•¹‘}‰åÑ•Ì‰ÕÉÍÑ}Í•É¥…±}Í•¹)ÍÑ…Ñ¥ŒÙ½¥É•Á±ä¡½¹ÍÐ¡…È€©Ì¤ì(€€€€¡Ù½¥¥Í•¹‘}‰åÑ•Ì¡Ì°ÍÑÉ±•¸¡Ì¤¤ì)ô(¥¹±Õ‘”€‰‰ÕÉÍÑ}…¥¸¹ ˆ(¥¹±Õ‘”€‰‰ÕÉÍÑ}±¥µ¥ÑÌ¹ ˆ()ÍÑ…Ñ¥ŒÙ½¥ÁÉ•Á…É•}Éà¡Ù½¥¤ì(€€€ÍÑ…Ñ¥ŒÕ¹Í¥¹•…±¥‰É…Ñ•‘}µ¡èì(€€€¥˜€¡Éá}É•…‘ä€˜˜€…Éá}É•…±¥‰É…Ñ¥½¹}ÍÑ…±” ¤¤É•ÑÕÉ¸ì(¥˜=9%}%}QIQ}M@ÌÉØÄ(€€€‰ÕÉÍÑ}…¥¹}µ¥ÉÉ½È ´Ä¤ì(€€€¥˜€¡…¥¹}‘•™…Õ±ÑÍ}Í…Ù•¤ì(€€€€€€€I}]I%Q ÁàØÀÁ„ÜÀäÑÔ°…¥¹}¥¹¥Ñ}Í…Ù•¤ì(€€€€€€€I}]I%Q ÁàØÀÁ„ÜÄÍÔ°…¥¹}Ñ¡É•Í¡½±‘}Í…Ù•¤ì(€€€€€€€…¥¹}‘•™…Õ±ÑÍ}Í…Ù•€ô™…±Í”ì(€€€ô(•¹‘¥˜(€€€¥˜€¡…±¥‰É…Ñ•‘}µ¡è€„ô™É•ÅÕ•¹å}µ¡èñðÉá}É•…±¥‰É…Ñ¥½¹}ÍÑ…±” ¤¤ì(€€€€€€€Éá}É•…±¥‰É…Ñ”¡™É•ÅÕ•¹å}µ¡è¤ì(€€€€€€€…±¥‰É…Ñ•‘}µ¡è€ô™É•ÅÕ•¹å}µ¡èì(€€€ô(¥˜=9%}%}QIQ}M@ÌÉÔ(€€€Á¡å}¡¥Á}Í•Ñ}¡…¸¡™É•ÅÕ•¹å}µ¡è°Éá}¡…¹¹•±}µ½‘”¤ì(•±Í”(€€€Á¡å}¡¥Á}Í•Ñ}¡…¸¡™É•ÅÕ•¹å}µ¡è°€À¤ì(•¹‘¥˜(€€€Á¡å}ÍÑ½Á}Ñá}Ñ½¹” Ä¤ì(€€€Á¡å}Á‰ÕÍ}Ý½É­µ½‘” ¤ì(€€€Á¡å}Á‰ÕÍ}áÁ‘}Ñá}½™˜ ¤ì(€€€Á¡å}Á‰ÕÍ}áÁ‘}Éá}½¸ Ä¤ì(€€€Á¡å}Í•Ñ}Éá±­}•¸ Ä¤ì(¥˜€…=9%}%}QIQ}M@ÌÉØ(€€€¥˜€¡Éá}™¥±Ñ•È€øô€À¤Á¡å}Éá}™¥±Ñ•É}µ½‘” ¡Õ¹Í¥¹•¥Éá}™¥±Ñ•È¤ì(•¹‘¥˜(€€€…¥¹}…ÁÁ±ä ¤ì(¥˜=9%}%}QIQ}M@ÌÉØ(€€€Éá}±½}Í•±•Ð¡Éá}±½}Á±…¸¡™É•ÅÕ•¹å}µ¡è¤¹…±Ñ•É¹…Ñ”¤ì(€€€•ÍÁ}É½µ}‘•±…å}ÕÌ ÌÀÀÀ¤ì(•¹‘¥˜(€€€Éá}É•…‘ä€ôÑÉÕ”ì)ô(¥¹±Õ‘”€‰™¥±Ñ•É}ÁÉ½‰”¹ ˆ((¥¹±Õ‘”€‰‰ÕÉÍÑ}…ÁÑÕÉ”¹ ˆ(¥˜‘•™¥¹•¡M5A1}IQ}AI=	¤€˜˜=9%}%}QIQ}M@ÌÉÔ(¼¨Y½±…Ñ¥±”°‰½Õ¹‘•‘ÕµÀµ±½¬½Í½ÕÉ”¥¹Ù•ÍÑ¥…Ñ¥½¸ì•á±Õ‘•™É½´É•±•…Í•Ì¸€¨¼)ÍÑ…Ñ¥ŒÕ¹Í¥¹•ÁÉ½‰•}Í½ÕÉ”°ÁÉ½‰•}±½¬°ÁÉ½‰•}…‘Œ€ô€Ðì)•áÑ•É¸Ù½¥Á¡å}…‘}É…Ñ•}Í•Ð¡Õ¹Í¥¹•¤ì)•áÑ•É¸Õ¹Í¥¹•Á¡å}¡¥Á}¤É}É•…‘I•œ¡Õ¹Í¥¹•°Õ¹Í¥¹•°Õ¹Í¥¹•¤ì)•áÑ•É¸Ù½¥Á¡å}¤É}ÝÉ¥Ñ•I•œ¡Õ¹Í¥¹•°Õ¹Í¥¹•°Õ¹Í¥¹•°Õ¹Í¥¹•¤ì)ÍÑ…Ñ¥Œ‰½½°ÁÉ½‰•}…ÁÑÕÉ”ì(•¹‘¥˜(¼¨Q¡”AA!MÝ…¥Ð…¹Ñ¡”ÑÉ¥•ÈÉÕ¸™É½´%I4€¡ÍÑ½­}…ÁÑÕÉ” ¤¥Ì¥¹±¥¹•(€¨¡•É”¤è…™Ñ•È„É•ÑÕ¹”½È½Ñ¡•È½µµ…¹‘ÌÑ¡¥Ì½‘”¥Ì¹½Ð¥¸Ñ¡”™±…Í (€¨…¡”°…¹±½…‘¥¹œ¥ÐÝ½Õ±‘•±…äÑ¡”ÑÉ¥•È‰äÍ•Ù•É…°µ¥É½Í•½¹‘Ì¸€¨¼)ÍÑ…Ñ¥Œ‰½½°%I5}QQH}}…ÑÑÉ¥‰ÕÑ•}| ¡¹½¥¹±¥¹”¤¤ÍÑ½­}…ÁÑÕÉ•}…±¥¹•¡Õ¹Í¥¹•¸°Õ¹Í¥¹•‘¥Ù¥‘•È°(€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€€¥¹ÐØÑ}Ð€©ÍÑ…ÉÐ¤ì(€€€¥˜€ …‰ÕÉÍÑ}Á¡…Í•}‰•¥¸ ¤¤É•ÑÕÉ¸™…±Í”ì(€€€€©ÍÑ…ÉÐ€ô•ÍÁ}Ñ¥µ•É}•Ñ}Ñ¥µ” ¤ì(€€€‰½½°‘½¹”€ôÍÑ½­}…ÁÑÕÉ”¡¸°‘¥Ù¥‘•È¤ì(€€€‰ÕÉÍÑ}Á¡…Í•}•¹ ¤ì€¼¨¹½Éµ…±±ä…±É•…‘ä•¹‘•…ÐÑ¡”ÑÉ¥•È€¨¼(€€€É•ÑÕÉ¸‘½¹”ì)ô()ÍÑ…Ñ¥Œ‰½½°…ÅÕ¥É•}¥Ä¡Õ¹Í¥¹•¸°Õ¹Í¥¹•‘¥Ù¥‘•È°Õ¹Í¥¹•€©…ÁÑÕÉ•}ÕÌ¤ì(¥˜=9%}%}QIQ}M@ÌÉØ(€€€¥˜€¡‘¥Ù¥‘•È€„ô€À€˜˜‘¥Ù¥‘•È€„ô€Ä€˜˜‘¥Ù¥‘•È€„ô€Ø¤ì(€€€€€€€É•Á±ä ‰IHÉ…Ñ•q¸ˆ¤ì(€€€€€€€É•ÑÕÉ¸™…±Í”ì(€€€ô(•¹‘¥˜(€€€ÁÉ•Á…É•}Éà ¤ì((€€€™½È€¡Õ¹Í¥¹•¨€ô€Àì¨€ð¸ì¨¬¬¤%E}	UIm©t€ô€Áá„Õ„ÀÀÔÕ…Ôì(€€€™½È€¡Õ¹Í¥¹•¨€ô€Àì¨€ð€Ðì¨¬¬¤%E}	UIm¸€¬©t€ô€ÁàÕ„Õ…„Õ„ÕÔx¨ì(€€€Õ¹Í¥¹•…¹…±½}Í…Ù•‘lÉtì(€€€Éá}…¹…±½}…ÁÁ±ä¡…¹…±½}Í…Ù•¤ì(€€€Õ¥¹ÐÌÉ}Ð½Ý¹•È€ôI}I¡MI5}=]9I}I¤ì(¥˜‘•™¥¹•¡M5A1}IQ}AI=	¤€˜˜=9%}%}QIQ}M@ÌÉÔ(€€€Õ¹Í¥¹•…‘}Í…Ù•€ôÁ¡å}¡¥Á}¤É}É•…‘I•œ ÁàØØ°€À°€Ð¤ì(€€€Õ¥¹ÐÌÉ}Ð…‘}‘¥¥Ñ…±}Í…Ù•€ôI}I ÁàØÀÁ„ÀÐÐà¤ì(€€€¥˜€¡ÁÉ½‰•}…‘Œ€ð€È¤Á¡å}…‘}É…Ñ•}Í•Ð¡ÁÉ½‰•}…‘Œ¤ì(•¹‘¥˜(€€€‰½½°‘½¹”€ôÑÉÕ”ì(€€€¥¹ÐØÑ}ÐÍÑ…ÉÐ€ô€Àì(¥˜=9%}%}QIQ}M@ÌÉÔ(€€€¥˜€¡‰ÕÉÍÑ}Á¡…Í”¹…Éµ•¤ì(€€€€€€€€¼¨IÕ¸…‘ÑÉ¥œ ¤½¹”Í¼Ñ¡…Ð¥Ð¥Ì¥¸Ñ¡”™±…Í …¡”è…™Ñ•È„(€€€€€€€€€¨É•ÍÑ…ÉÐ°„É•ÑÕ¹”½È„…¥¸¡…¹”¥Ð¥Ì¹½Ð°…¹Ñ¡”…±¥¹•(€€€€€€€€€¨…ÁÑÕÉ”Ý½Õ±ÍÑ…ÉÐ±…Ñ”¸€¨¼(€€€€€€€ÍÑ½­}…ÁÑÕÉ” ÈÔØ°‘¥Ù¥‘•È¤ì(€€€€€€€™½È€¡Õ¹Í¥¹•¨€ô€Àì¨€ð€ÈÔØì¨¬¬¤%E}	UIm©t€ô€Áá„Õ„ÀÀÔÕ…Ôì(€€€ô(•¹‘¥˜(€€€€¼¨Y•¹‘½ÈÍ•±•Ñ½È€Àµ…ÁÌÑ¼É…ÜÍ½ÕÉ”€ÄÔ…¹ÁÕ±Í•ÌÑ¡”Í½™ÑÝ…É”ÑÉ¥•È¸(€€€€€¨%¸Á…ÉÑ¥Õ±…È°‘¼9=PÍ•ÐQI0‰¥Ð€ÄÜ…Ì¥¸Ñ¡”ØÄ½¹Ñ¥¹Õ½ÕÌ‰…­•¹è(€€€€€¨½¸Ñ¡¥ÌÔ¥ÐÁÉ½‘Õ•½¹±ä„Í¡½ÉÐ°¥¹½µÁ±•Ñ”Í¹…ÁÍ¡½Ð¸€¨¼(¥˜‘•™¥¹•¡M5A1}IQ}AI=	¤€˜˜=9%}%}QIQ}M@ÌÉÔ(€€€¥˜€¡ÁÉ½‰•}…ÁÑÕÉ”€˜˜ÁÉ½‰•}Í½ÕÉ”€ø€À¤ì(€€€€€€€ÍÑ…ÉÐ€ô•ÍÁ}Ñ¥µ•É}•Ñ}Ñ¥µ” ¤ì(€€€€€€€€¼¨M••ÍÑ½¬Á…­¥¹œ½±½¬Í•ÑÕÀ°Ñ¡•¸‰½Õ¹‘•É…ÜµÍ½ÕÉ”…ÁÑÕÉ”¸€¨¼(€€€€€€€…‘ÑÉ¥œ ÈÔÔ°€À°€À°ÁÉ½‰•}±½¬€¨€ÉÔ°€À°€À°€À°€À°€À¤ì(€€€€€€€™½È€¡Õ¹Í¥¹•¨€ô€Àì¨€ð¸ì¨¬¬¤%E}	UIm©t€ô€Áá„Õ„ÀÀÔÕ…Ôì(€€€€€€€Õ¥¹ÐÌÉ}Ðµ½‘”€ôI}I ÁàØÀÁ„äÀÀà¤ì(€€€€€€€I}]I%Q ÁàØÀÁ„äÀÀà°€¡µ½‘”€˜øÁàÀÀÅ”ÀÀÀÁÔ¤ð€ ¡ÁÉ½‰•}Í½ÕÉ”€´€Ä¤€ðð€ÄÜ¤¤ì(€€€€€€€I}]I%Q¡MI5}=]9I}I°€¡½Ý¹•È€˜øÁá˜ÀÁÔ¤ð€ÁàÄÀÈÀÁÔ¤ì(€€€€€€€Õ¥¹ÐÌÉ}ÐÑÉ°€ô€ÁààÀÀÀÀÀÀÁÔð¸ì(€€€€€€€I}]I%Q ÁàØÀÁ„äÀÀÐ°ÑÉ°¤ì(€€€€€€€I}]I%Q ÁàØÀÁ„äÀÀÐ°ÑÉ°ð€ ÅÔ€ðð€Ää¤¤ì(€€€€€€€I}]I%Q ÁàØÀÁ„äÀÀÐ°ÑÉ°¤ì(€€€€€€€¥¹ÐØÑ}ÐÝ…¥Ñ}ÍÑ…ÉÐ€ô•ÍÁ}Ñ¥µ•É}•Ñ}Ñ¥µ” ¤ì(€€€€€€€Ý¡¥±”€ „¡I}I ÁàØÀÁ„äÀÀÐ¤€˜€ ÅÔ€ðð€ÈÈ¤¤€˜˜•ÍÁ}Ñ¥µ•É}•Ñ}Ñ¥µ” ¤€´Ý…¥Ñ}ÍÑ…ÉÐ€ð€ÈÀÀÀÀ¤íô(€€€€€€€I}]I%Q ÁàØÀÁ„äÀÀÐ°€À¤ì(€€€€€€€I}]I%Q ÁàØÀÁ„äÀÀà°µ½‘”¤ì(€€€ô•±Í”(€€€€€€€‘½¹”€ôÍÑ½­}…ÁÑÕÉ•}…±¥¹•¡¸°ÁÉ½‰•}…ÁÑÕÉ”€üÁÉ½‰•}±½¬€è‘¥Ù¥‘•È°€™ÍÑ…ÉÐ¤ì(•±Í”(€€€‘½¹”€ôÍÑ½­}…ÁÑÕÉ•}…±¥¹•¡¸°‘¥Ù¥‘•È°€™ÍÑ…ÉÐ¤ì(•¹‘¥˜(€€€Õ¥¹ÐÏ5¶‰žËkºwµçq…ÁÍ•¤¤É•ÑÕÉ¸™…±Í”ì(€€€É•ÑÕÉ¸‰ÕÉÍÑ}Í•¹‘}…ÁÑÕÉ”¡¸°™½Éµ…Ð°•±…ÁÍ•¤ì)ô((¥˜=9%}%}QIQ}M@ÌÉØÄñð=9%}%}QIQ}M@ÌÉØ)ÍÑ…Ñ¥Œ‰½½°É¥¹}Ñ•ÍÐ¡½¹ÍÐ¡…È€©±¥¹”¤ì(€€€Õ¹Í¥¹•µÌ°É…Ñ”°ÍÑÉ¥‘”€ô€Ä°ÕÁ˜€ô€Ä°‘•Ð€ô€À°¸€ô€ÈÔØ°ÍÑ…ÑÌ€ô€Àì(€€€¡…È•áÑÉ„ì(€€€¥¹Ð™¥•±‘Ì€ô(€€€€€€€ÍÍ…¹˜¡±¥¹”°€‰MA€•Ô€•Ô€•Ô€•Ô€•Ô€•Ô€•Ô€•Œˆ°€™µÌ°€™ÍÑÉ¥‘”°€™ÕÁ˜°€™‘•Ð°€™É…Ñ”°€™¸°€™ÍÑ…ÑÌ°€™•áÑÉ„¤ì(€€€‰½½°ÍÁ•Œ€ô™¥•±‘Ì€ôô€Øñð™¥•±‘Ì€ôô€Üì(€€€¥˜€¡ÍÁ•Œ€˜˜€¡¸€„ô€ÈÔØñð‰ÕÉÍÑ}Í•É¥…±}Á½ÉÐ ¤€ôô	UIMQ}MI%1}UIP¤¤É•ÑÕÉ¸™…±Í”ì(¥™‘•˜I%9}AI=	(€€€¥˜€ …ÍÁ•Œ¤(€€€€€€€ÍÁ•Œ€ô(€€€€€€€€€€€ÍÍ…¹˜¡±¥¹”°€‰I%9MA€•Ô€•Ô€•Ô€•Ô€•Ô€•Ô€•Œˆ°€™µÌ°€™ÍÑÉ¥‘”°€™ÕÁ˜°€™‘•Ð°€™É…Ñ”°€™¸°€™•áÑÉ„¤€ôô€Øì(€€€¥˜€ …ÍÁ•Œ€˜˜ÍÍ…¹˜¡±¥¹”°€‰I%9QMP€•Ô€•Ô€•Œˆ°€™µÌ°€™É…Ñ”°€™•áÑÉ„¤€„ô€È¤É•ÑÕÉ¸™…±Í”ì(•±Í”(€€€¥˜€ …ÍÁ•Œ¤É•ÑÕÉ¸™…±Í”ì(•¹‘¥˜(€€€¥˜€¡µÌ€ø€àØÐÀÀÀÀÁÔñð€…É¥¹}…ÁÑÕÉ•}É…Ñ•}¡è¡É…Ñ”¤ñð€…ÍÑÉ¥‘”ñð€…ÕÁ˜ñð‘•Ð€ø€ÄñðÍÑ…ÑÌ€ø€Äñð(€€€€€€€ÍÑÉ¥‘”€ø€ØÐñðÕÁ˜€ø€ÄÀÀÀñð¸€„ô€ÈÔØ¤ì(€€€€€€€É•Á±ä ‰IHÍÁ•}…ÉÍq¸ˆ¤ì(€€€€€€€É•ÑÕÉ¸ÑÉÕ”ì(€€€ô(€€€¥˜€¡ÍÁ•Œ¤ì(€€€€€€€É¥¹}…ÁÑÕÉ•}¥¹¥Ð ¤ì(€€€€€€€¡…È¡làÁtì(€€€€€€€Í¹ÁÉ¥¹Ñ˜¡ °Í¥é•½˜¡ ¤°€‰MA€•Ô€•Ô€•Ô€•Õq¸ˆ°¸°É¥¹}…ÁÑÕÉ•}É…Ñ•}¡è¡É…Ñ”¤°I%9}Q!IM!=1°(€€€€€€€€€€€€€€€€™É•ÅÕ•¹å}µ¡è¤ì(€€€€€€€É•Á±ä¡ ¤ì(€€€ô(€€€ÁÉ•Á…É•}Éà ¤ì(€€€Õ¹Í¥¹•Í…Ù•‘lÉtì(€€€Éá}…¹…±½}…ÁÁ±ä¡Í…Ù•¤ì(€€€É¥¹}½¹™¥}Ð™œ€ôì¹µ½‘”€ôÍÁ•Œ€üI%9}5=}MA€èI%9}5=}MQQL°(€€€€€€€€€€€€€€€€€€€€€€€€€¹É…Ñ”€ôÉ…Ñ”°(€€€€€€€€€€€€€€€€€€€€€€€€€¹‘ÕÉ…Ñ¥½¹}µÌ€ôµÌ°(€€€€€€€€€€€€€€€€€€€€€€€€€¹¹™™Ð€ô¸°(€€€€€€€€€€€€€€€€€€€€€€€€€¹ÍÑÉ¥‘”€ôÍÑÉ¥‘”°(€€€€€€€€€€€€€€€€€€€€€€€€€¹Õ¹¥ÑÍ}Á•É}™É…µ”€ôÕÁ˜°(€€€€€€€€€€€€€€€€€€€€€€€€€¹µ…á}¡½±€ô‘•Ð€ôô€Ä°(€€€€€€€€€€€€€€€€€€€€€€€€€¹ÍÑ…ÑÌ€ôÍÑ…ÑÌ€„ô€Áôì(€€€É¥¹}É•ÍÕ±Ñ}ÐÈì(€€€É¥¹}…ÁÑÕÉ•}ÉÕ¸ ™™œ°€™È¤ì(€€€Éá}…¹…±½}É•ÍÑ½É”¡Í…Ù•¤ì(€€€¡…È¡lÈÀÁtì(€€€Í¹ÁÉ¥¹Ñ˜¡ °Í¥é•½˜¡ ¤°€ˆ•Ì€•Ô€•Ô€•Ô€•±±Ô€•±±Ô€•Ô€•Ô€•Ô€•Ô€•Ô€•Ô€•Õq¸ˆ°ÍÁ•Œ€ü€‰MA9ˆ€è€‰I%9QMPˆ°(€€€€€€€€€€€€€¡Õ¹Í¥¹•¥È¹ÍÑ…ÑÕÌ°€¡Õ¹Í¥¹•¥È¹‘•Ñ…¥°°€¡Õ¹Í¥¹•¥È¹Õ¹¥ÑÌ°€¡Õ¹Í¥¹•±½¹œ±½¹œ¥È¹Á…¥ÉÌ°(€€€€€€€€€€€€€¡Õ¹Í¥¹•±½¹œ±½¹œ¥È¹•±…ÁÍ•‘}ÕÌ°€¡Õ¹Í¥¹•¥È¹±…Ñ•}µ…à°€¡Õ¹Í¥¹•¥È¹Ý½É­}µ…à°€¡Õ¹Í¥¹•¥È¹™É…µ•Ì°(€€€€€€€€€€€€€¡Õ¹Í¥¹•¥È¹‘É½ÁÌ°€¡Õ¹Í¥¹•¥È¹…‰…¹‘½¹•°€¡Õ¹Í¥¹•¥È¹™™ÑÌ°È¹ÍÑ½ÁÁ•‘}‰å}¡½ÍÐ¤ì(€€€É•Á±ä¡ ¤ì(€€€É•ÑÕÉ¸ÑÉÕ”ì)ô(•¹‘¥˜()ÍÑ…Ñ¥ŒÙ½¥¡…¹‘±•}½µµ…¹¡¡…È€©±¥¹”¤ì()Ù½¥…ÁÁ}µ…¥¸¡Ù½¥¤ì((€€€•ÍÁ}±½}±•Ù•±}Í•Ð ˆ¨ˆ°MA}1=}9=9¤ì(€€€•ÍÁ}•ÉÉ}Ð”€ô¹ÙÍ}™±…Í¡}¥¹¥Ð ¤ì(€€€¥˜€¡”€ôôMA}II}9YM}9=}I}ALñð”€ôôMA}II}9YM}9]}YIM%=9}=U9¤ì(€€€€€€€MA}II=I}!,¡¹ÙÍ}™±…Í¡}•É…Í” ¤¤ì(€€€€€€€”€ô¹ÙÍ}™±…Í¡}¥¹¥Ð ¤ì(€€€ô(€€€MA}II=I}!,¡”¤ì(€€€ÕÍ‰}Í•É¥…±}©Ñ…}‘É¥Ù•É}½¹™¥}ÐÕÍˆ€ôì¹Ñá}‰Õ™™•É}Í¥é”€ô€ÔÄÈ°€¹Éá}‰Õ™™•É}Í¥é”€ô€ÔÄÉôì(€€€MA}II=I}!,¡ÕÍ‰}Í•É¥…±}©Ñ…}‘É¥Ù•É}¥¹ÍÑ…±° ™ÕÍˆ¤¤ì(€€€MA}II=I}!,¡•ÍÁ}•Ù•¹Ñ}±½½Á}É•…Ñ•}‘•™…Õ±Ð ¤¤ì(€€€Ý¥™¥}¥¹¥Ñ}½¹™¥}Ð™œ€ô]%%}%9%Q}=9%}U1P ¤ì(¥˜=9%}%}QIQ}M@ÌÉØÄñð=9%}%}QIQ}M@ÌÉØ(€€€™œ¹ÍÑ…Ñ¥}Éá}‰Õ™}¹Õ´€ô€Ðì(•¹‘¥˜(€€€MA}II=I}!,¡•ÍÁ}Ý¥™¥}¥¹¥Ð ™™œ¤¤ì(€€€MA}II=I}!,¡•ÍÁ}Ý¥™¥}Í•Ñ}ÍÑ½É…”¡]%%}MQ=I}I4¤¤ì(€€€MA}II=I}!,¡•ÍÁ}Ý¥™¥}Í•Ñ}µ½‘”¡]%%}5=}9U10¤¤ì(€€€MA}II=I}!,¡•ÍÁ}Ý¥™¥}ÍÑ…ÉÐ ¤¤ì(€€€MA}II=I}!,¡•ÍÁ}Ý¥™¥}Í•Ñ}ÁÌ¡]%%}AM}9=9¤¤ì(€€€MA}II=I}!,¡•ÍÁ}Ý¥™¥}Í•Ñ}ÁÉ½µ¥ÍÕ½ÕÌ¡ÑÉÕ”¤¤ì(€€€MA}II=I}!,¡•ÍÁ}Ý¥™¥}Í•Ñ}¡…¹¹•° Ä°]%%}M=9}!9}9=9¤¤ì(¥˜=9%}%}QIQ}M@ÌÉÔñð=9%}%}QIQ}M@ÌÉØÄ(€€€€¼¨Ô…‘ÑÉ¥œ ¤…¹ØÄ‘ÕµÀÍ•ÑÕÀ…•ÍÌ€ÁàØÀÁ„ÈÁˆÐ¥¸Ñ¡”	P‰±½¬¸(€€€€€¨]¥Ñ¡½ÕÐÑ¡”	Pµ½‘•´±½¬°•… É•…½ÝÉ¥Ñ”Ý…¥ÑÌ…‰½ÕÐ€À¸àµÌ™½È„(€€€€€¨‰ÕÌÑ¥µ•½ÕÐ¸!½±Ñ¡”±½¬Ñ¼…Ù½¥øÄ¸ØµÌ½˜…ÁÑÕÉ”Í•ÑÕÀ½Ù•É¡•…¸€¨¼(€€€µ½‘•µ}±½­}µ½‘Õ±•}•¹…‰±”¡AI%A!}	Q}5=U1¤ì(•¹‘¥˜(€€€ÁÉ•Á…É•}Éà ¤ì(€€€•ÍÁ}±½}±•Ù•±}Í•Ð ˆ¨ˆ°MA}1=}9=9¤ì(€€€€¡Ù½¥¥ÕÍ‰}Í•É¥…±}©Ñ…}Ý…¥Ñ}Ñá}‘½¹”¡Á‘5M}Q=}Q%-L ÄÀÀ¤¤ì(€€€MA}II=I}!,¡ÕÍ‰}Í•É¥…±}©Ñ…}‘É¥Ù•É}Õ¹¥¹ÍÑ…±° ¤¤ì(€€€‰ÕÉÍÑ}Í•É¥…±}¥¹¥Ð ¤ì(€€€‰ÕÉÍÑ}Í•É¥…±}Í•ÉÙ”¡¡…¹‘±•}½µµ…¹¤ì)ô((‘•™¥¹”	UIMQ}5a}IQ€¡=9%}%}QIQ}M@ÌÉØ€ü€Ø€è€Ô¤(¥¹±Õ‘”€‰‰ÕÉÍÑ}½µµ…¹‘Ì¹ ˆ()ÍÑ…Ñ¥ŒÙ½¥¡…¹‘±•}½µµ…¹¡¡…È€©±¥¹”¤ì(€€€¥˜€¡‰ÕÉÍÑ}Ù•ÉÍ¥½¹}½µµ…¹¡±¥¹”¤¤É•ÑÕÉ¸ì(€€€¥˜€¡‰ÕÉÍÑ}Á¥½}½µµ…¹¡±¥¹”¤¤É•ÑÕÉ¸ì(¥™‘•˜I%9}AI=	(€€€¥˜€¡É¥¹}ÁÉ½‰•}½µµ…¹¡±¥¹”¤¤É•ÑÕÉ¸ì(•¹‘¥˜(¥˜=9%}%}QIQ}M@ÌÉØÄñð=9%}%}QIQ}M@ÌÉØ(€€€¥˜€¡É¥¹}Ñ•ÍÐ¡±¥¹”¤¤É•ÑÕÉ¸ì(•¹‘¥˜(€€€¥˜€¡ÍÁ•ÑÉÕµ}½µµ…¹¡±¥¹”°™É•ÅÕ•¹å}µ¡è°ÍÁ•ÑÉÕµ}…ÅÕ¥É”¤¤É•ÑÕÉ¸ì(¥™‘•˜%1QI}I%MQI}AI=	(€€€¥˜€¡™¥±Ñ•É}ÁÉ½‰•}½µµ…¹¡±¥¹”¤¤É•ÑÕÉ¸ì(•¹‘¥˜(€€€¥˜€¡±¥µ¥ÑÍ}½µµ…¹¡±¥¹”¤¤É•ÑÕÉ¸ì(€€€¥˜€¡…¥¹}½µµ…¹¡±¥¹”¤¤É•ÑÕÉ¸ì(€€€¥˜€¡‰ÕÉÍÑ}½µµ½¹}½µµ…¹¡±¥¹”¤¤É•ÑÕÉ¸ì(€€€Õ¹Í¥¹•¸ì(€€€Õ¹Í¥¹•É…Ñ”}}…ÑÑÉ¥‰ÕÑ•}| ¡Õ¹ÕÍ•¤¤ì€¼¨½¹±äÑ¡”‘¥…¹½ÍÑ¥ŒÁÉ½‰•ÌÕÍ”¥Ð€¨¼(€€€¡…È•áÑÉ„ì(€€€¥˜€ …ÍÑÉµÀ¡±¥¹”°€‰ALˆ¤¤ì(€€€€€€€É•Á±ä (€€€€€€€€€€€€‰ALYIM%=8A%<MAMA8MAALMAMQPPUIQ	UIa1%5%QL%8!]%DàMI%11Mˆ(€€€€€€€€€€€€ˆQU9aPˆ(¥˜=9%}%}QIQ}M@ÌÉØ(€€€€€€€€€€€€ˆI`ÐÀI`ÄØˆ(•±Í”(€€€€€€€€€€€€ˆ1A1AÄÈˆ(•¹‘¥˜(€€€€€€€€€€€€ˆ1AAA!Mˆ(¥˜=9%}MA}MI}UIQ}9	1(€€€€€€€€€€€€ˆU1MI%0ˆ(•¹‘¥˜(€€€€€€€€€€€€‰q¸ˆ¤ì(€€€ô(¥˜=9%}%}QIQ}M@ÌÉÔñð=9%}%}QIQ}M@ÌÉØÄñð=9%}%}QIQ}M@ÌÉØ(€€€•±Í”¥˜€¡ÍÍ…¹˜¡±¥¹”°€‰	9]%Q €•Ô€•Œˆ°€™¸°€™•áÑÉ„¤€ôô€Ä€˜˜(€€€€€€€€€€€€€ …¸ñð€¡¸€øôIa}	9]%Q!}5%8€˜˜¸€ðôIa}	9]%Q!}5`¤¤¤ì(€€€€€€€Éá}…¹…±½}™¥±Ñ•È€ôÉá}‰…¹‘Ý¥‘Ñ¡}‘…À¡¸¤ì(¥˜=9%}%}QIQ}M@ÌÉÔ(€€€€€€€Õ¹Í¥¹•µ½‘”€ôÉá}‰…¹‘Ý¥‘Ñ¡}Á¡å}µ½‘”¡¸¤ì(€€€€€€€¥˜€¡µ½‘”€„ôÉá}¡…¹¹•±}µ½‘”¤ì(€€€€€€€€€€€Éá}¡…¹¹•±}µ½‘”€ôµ½‘”ì(€€€€€€€€€€€Éá}É•…‘ä€ô™…±Í”ì(€€€€€€€€€€€ÁÉ•Á…É•}Éà ¤ì(€€€€€€€ô(•¹‘¥˜(€€€€€€€É•Á±ä ‰=-q¸ˆ¤ì(€€€ô(•¹‘¥˜(€€€•±Í”¥˜€ …ÍÑÉµÀ¡±¥¹”°€‰1AUQ<ˆ¤¤ì(€€€€€€€Éá}…¹…±½}™¥±Ñ•È€ô€´Äì(€€€€€€€É•Á±ä ‰=-q¸ˆ¤ì(€€€ô•±Í”¥˜€¡ÍÍ…¹˜¡±¥¹”°€‰1A€•Ô€•Œˆ°€™¸°€™•áÑÉ„¤€ôô€Ä€˜˜¸€ðô€ØÌ¤ì(€€€€€€€Éá}…¹…±½}™¥±Ñ•È€ô€¡¥¹Ð¥¸ì(€€€€€€€É•Á±ä ‰=-q¸ˆ¤ì(€€€ô•±Í”¥˜€ …ÍÑÉµÀ¡±¥¹”°€‰1Aüˆ¤¤ì(€€€€€€€ÁÉ•Á…É•}Éà ¤ì(€€€€€€€¡…È…¹ÍÝ•ÉlØÑtì(€€€€€€€Í¹ÁÉ¥¹Ñ˜¡…¹ÍÝ•È°Í¥é•½˜¡…¹ÍÝ•È¤°€‰1A€•€•Ô€•Õq¸ˆ°Éá}…¹…±½}™¥±Ñ•È°(€€€€€€€€€€€€€€€€Á¡å}¡¥Á}¤É}É•…‘I•œ ÁàØÜ°€Ä°Ia}%1QI}I¤°(€€€€€€€€€€€€€€€€Á¡å}¡¥Á}¤É}É•…‘I•œ ÁàØÜ°€Ä°Ia}%1QI}I€¬€Ä¤¤ì(€€€€€€€É•Á±ä¡…¹ÍÝ•È¤ì(€€€ô(¥˜€…=9%}%}QIQ}M@ÌÉØ(€€€•±Í”¥˜€ …ÍÑÉµÀ¡±¥¹”°€‰1AUQ<ˆ¤¤ì(€€€€€€€Éá}™¥±Ñ•È€ô€´Äì(€€€€€€€Éá}É•…‘ä€ô™…±Í”ì(€€€€€€€ÁÉ•Á…É•}Éà ¤ì(€€€€€€€É•Á±ä ‰=-q¸ˆ¤ì(€€€ô•±Í”¥˜€¡ÍÍ…¹˜¡±¥¹”°€‰1A€•Ô€•Œˆ°€™¸°€™•áÑÉ„¤€ôô€Ä€˜˜€¡¸€ôô€Àñð¸€ôô€Ðñð¸€ôô€àñð¸€ôô€ÄÈ¤¤ì(€€€€€€€Éá}™¥±Ñ•È€ô€¡¥¹Ð¥¸ì(€€€€€€€Éá}É•…‘ä€ô™…±Í”ì(€€€€€€€ÁÉ•Á…É•}Éà ¤ì(€€€€€€€É•Á±ä ‰=-q¸ˆ¤ì(€€€ô•±Í”¥˜€ …ÍÑÉµÀ¡±¥¹”°€‰1Aüˆ¤¤ì(€€€€€€€¡…È…¹ÍÝ•ÉlØÑtì(€€€€€€€Í¹ÁÉ¥¹Ñ˜¡…¹ÍÝ•È°Í¥é•½˜¡…¹ÍÝ•È¤°€‰1A€•€•Õq¸ˆ°Éá}™¥±Ñ•È°(€€€€€€€€€€€€€€€€€¡Õ¹Í¥¹•¤ ¡I}I ÁàØÀÁ„ÀÐÌÀ¤€øø€Äà¤€˜€ÄÔ¤¤ì(€€€€€€€É•Á±ä¡…¹ÍÝ•È¤ì(€€€ô(•¹‘¥˜(¥˜‘•™¥¹•¡Õ}QU9}AI=	¤€˜˜=9%}%}QIQ}M@ÌÉÔ(€€€•±Í”¥˜€¡ÍÍ…¹˜¡±¥¹”°€‰IE`€•Ô€•Œˆ°€™¸°€™•áÑÉ„¤€ôô€Ä€˜˜¸€øô€ÄÀÀ€˜˜¸€ðô€ÜÔÀÀ¤ì(€€€€€€€™É•ÅÕ•¹å}µ¡è€ô¸ì(€€€€€€€Éá}É•…‘ä€ô™…±Í”ì(€€€€€€€ÁÉ•Á…É•}Éà ¤ì(€€€€€€€É•Á±ä ‰=-q¸ˆ¤ì(€€€ô(•¹‘¥˜(¥˜‘•™¥¹•¡M5A1}IQ}AI=	¤€˜˜=9%}%}QIQ}M@ÌÉÔ(€€€•±Í”¥˜€¡ÍÍ…¹˜¡±¥¹”°€‰IaAI=	€•Ô€•Ô€•Œˆ°€™¸°€™É…Ñ”°€™•áÑÉ„¤€ôô€È€˜˜¸€ð€ÄÜ€˜˜É…Ñ”€ð€à¤ì(€€€€€€€ÁÉ½‰•}Í½ÕÉ”€ô¸ì(€€€€€€€ÁÉ½‰•}±½¬€ôÉ…Ñ”ì(€€€€€€€ÁÉ½‰•}…ÁÑÕÉ”€ôÑÉÕ”ì(€€€€€€€…ÁÑÕÉ” ÄØÌàÀ°€À°€ÈÀ¤ì(€€€€€€€ÁÉ½‰•}…ÁÑÕÉ”€ô™…±Í”ì(€€€ô•±Í”¥˜€¡ÍÍ…¹˜¡±¥¹”°€‰1=,€•Ô€•Œˆ°€™¸°€™•áÑÉ„¤€ôô€Ä€˜˜€¡¸€ð€Èñð¸€ôô€Ð¤¤ì(€€€€€€€ÁÉ½‰•}…‘Œ€ô¸ì(€€€€€€€É•Á±ä ‰=-q¸ˆ¤ì(€€€ô(•¹‘¥˜(€€€•±Í”(€€€€€€€É•Á±ä ‰IH½µµ…¹‘q¸ˆ¤ì)ô(

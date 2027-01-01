@@ -1,352 +1,1 @@
-"""Host checks of production tuning helpers/parsers; no RF hardware is used."""
-from pathlib import Path
-import shutil
-import subprocess
-import tempfile
-import unittest
-
-MAIN = Path(__file__).resolve().parents[1] / 'main'
-
-@unittest.skipUnless(shutil.which('cc'), 'Host C compiler unavailable')
-class Tuning(unittest.TestCase):
-    def compile_run(self, source):
-        with tempfile.TemporaryDirectory() as tmp:
-            c = Path(tmp) / 'check.c'
-            exe = Path(tmp) / 'check'
-            c.write_text(source)
-            subprocess.run(['cc', '-std=c11', '-Werror=implicit-function-declaration',
-                            '-I'+str(MAIN/'common'), '-I'+str(MAIN), str(c), '-o', str(exe)], check=True)
-            subprocess.run([str(exe)], check=True)
-
-    def test_c5_exact_frequency_and_bandwidth_mode(self):
-        self.compile_run(r'''
-#include <assert.h>
-static unsigned tuned, selected_mode;
-void phy_set_chanfreq(unsigned f, unsigned mode) { tuned=f; selected_mode=mode; }
-#include "targets/esp32c5/tuning.h"
-int main(void) {
-    for (unsigned mode=0; mode<=1; mode++)
-        for (unsigned mhz=100; mhz<=6000; mhz++) {
-            c5_set_chan(mhz,mode);
-            assert(tuned==mhz && selected_mode==mode);
-        }
-}
-''')
-
-    def test_receive_frequency_maps_to_each_chip_pll(self):
-        stub = r'''
-#include <assert.h>
-#include <stdbool.h>
-bool rx_recalibration_stale(void) { return false; }
-void rx_recalibrate(unsigned mhz) {}
-#include <stdbool.h>
-#include <stdint.h>
-#include "rx_tuning.h"
-static unsigned calibrated, pll, writes;
-static int pll_offset;
-static unsigned ckgen=0x63, cap=0xb0;
-unsigned ram_chip_i2c_readReg(unsigned b,unsigned h,unsigned r){assert(r==0);assert((b==0x65 && h==4)||(b==0x62 && h==1));return b==0x65?ckgen:cap;}
-void ram_chip_i2c_writeReg(unsigned b,unsigned h,unsigned r,unsigned v){assert(r==0);assert((b==0x65 && h==4)||(b==0x62 && h==1));if(b==0x65)ckgen=v;else cap=v;}
-unsigned rom_chip_i2c_readReg(unsigned b,unsigned h,unsigned r){assert(h==1 && ((b==0x65 && r==0)||(b==0x62 && r==16)));return ckgen;}
-void rom_chip_i2c_writeReg(unsigned b,unsigned h,unsigned r,unsigned v){assert(h==1 && ((b==0x65 && r==0)||(b==0x62 && r==16)));ckgen=v;}
-#define rom1_chip_i2c_readReg rom_chip_i2c_readReg
-#define rom1_chip_i2c_writeReg rom_chip_i2c_writeReg
-unsigned phy_i2c_readReg(unsigned b,unsigned h,unsigned r){assert(b==0x62 && h==1 && r==12);return 0;}
-void phy_i2c_writeReg(unsigned b,unsigned h,unsigned r,unsigned v){assert(0);}
-void esp_rom_delay_us(unsigned us){(void)us;}
-unsigned char phy_param[50] = {[49]=2};
-void phy_chip_set_chan(unsigned f,unsigned m){assert(m==0);calibrated=pll=f;}
-void chip_v7_set_chan(unsigned f,unsigned m){phy_chip_set_chan(f,m);}
-void set_chanfreq(unsigned f,unsigned m){phy_chip_set_chan(f,m);}
-void phy_set_chanfreq(unsigned f,unsigned m){phy_chip_set_chan(f,m);}
-void phy_set_freq(unsigned f,int o){pll=f;pll_offset=o;writes++;}
-void set_rf_freq_offset(unsigned c,unsigned f,int o){assert(c==0);phy_set_freq(f,o);}
-void rom_set_rf_freq_offset(unsigned c,unsigned f,int o){assert(c==0);phy_set_freq(f,o);}
-void phy_set_rf_freq_offset(unsigned c,unsigned f,int o){assert(c==phy_param[49]);phy_set_freq(f,o);}
-unsigned rtc_clk_xtal_freq_get(void){return 40;}
-'''
-        helpers = {}
-        for target, start, end, call in [
-            ('esp32', 'static void tune_rx(', '#define IQ_BUFFER', 'tune_rx(f)'),
-            ('esp32c2', 'static void tune_rx(', '#define send_bytes', 'tune_rx(f)'),
-            ('esp32h2', 'static void tune_rx(', '#define send_bytes', 'tune_rx(f)'),
-            ('esp32c3', 'static void tune_rx(', '#define send_bytes', 'tune_rx(f)'),
-            ('esp32s2', 'static void s2_tune(', '#define S2_FREQ_MIN', 's2_tune(f)'),
-            ('esp32s3', 'static void s3_tune(', '#define S3_FREQ_MIN', 's3_tune(f)'),
-        ]:
-            source = (MAIN/'targets'/target/'receiver.c').read_text()
-            helpers[target] = (source[source.index(start, source.index(start)+1) if target == "esp32" else source.index(start):source.index(end)], call)
-        source = (MAIN/'targets/esp32c6/chip.h').read_text()
-        helpers['esp32c6'] = (source[source.index('static void c6_set_chan('):source.index('#define phy_chip_set_chan')], 'c6_set_chan(f,0)')
-        for target, call in [('esp32c5','c5_set_chan(f,0)'), ('esp32c61','c61_set_chan(f,0)'), ('esp32s31','s31_tune(f)')]:
-            helpers[target] = (f'#include "targets/{target}/tuning.h"\n', call)
-        for target, (helper, call) in helpers.items():
-            with self.subTest(target=target):
-                lo = target in ('esp32','esp32s2','esp32s3','esp32c2','esp32c3','esp32c6')
-                setup = f'#define CONFIG_IDF_TARGET_{target.upper()} 1\n'
-                setup += '#include "rx_lo.h"\n' if lo else ''
-                if target=='esp32s2':setup += 'static bool s2_pll_calibrate(void){return true;}\n'
-                self.compile_run(stub+setup+helper+r'''
-int main(void){
- assert(!rx_frequency_valid(99) && !rx_frequency_valid(6001));
- for(unsigned f=100;f<=6000;f++){
-  assert(rx_frequency_valid(f));
-  CALL;
-  unsigned expected_khz=f*1000u;
-#if CONFIG_IDF_TARGET_ESP32 || CONFIG_IDF_TARGET_ESP32S2 || CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C3 || CONFIG_IDF_TARGET_ESP32C2 || CONFIG_IDF_TARGET_ESP32C6
-  if(f>=1842 && f<2210)expected_khz=f*1200u;
-  assert(ckgen==0x63); /* Calibration must leave the selector in normal mode. */
-#endif
-#if CONFIG_IDF_TARGET_ESP32
-  int64_t error=((int64_t)pll*1024+pll_offset)*1000-(int64_t)expected_khz*1024;
-  assert(error>=-500 && error<=500);
-  if(pll!=2412)assert(!(cap&128));
-#else
-  assert(pll*1000u+pll_offset==expected_khz);
-#endif
-  bool channel=(f>=2412 && f<=2472 && (f-2412)%5==0)||f==2484;
-  assert(calibrated==EXPECTED);
- }
-#if CONFIG_IDF_TARGET_ESP32S3
- for(int offset=-100;offset<=100;offset+=100){
-  s3_fofs=offset;
-  pll_offset=0;
-  s3_tune(2412);
-  assert(pll==2412 && pll_offset==offset);
-  s3_tune(2001);
-  assert(pll==2401 && pll_offset==200+offset);
-  assert(ckgen==0x63);
- }
-#endif
-#if !CONFIG_IDF_TARGET_ESP32C5
- assert(writes>5800);
-#endif
-}
-'''.replace('CALL',call).replace('EXPECTED','f' if target=='esp32c5' else '(channel?f:2412u)'))
-
-    def test_alternate_lo_setup_and_return_to_normal(self):
-        for target, tune in [('esp32s2', 's2_tune'), ('esp32s3', 's3_tune'), ('esp32c3', 'tune_rx'), ('esp32c2', 'tune_rx'), ('esp32c6', 'c6_tune')]:
-            path = MAIN/'families/c5_c6_c61/receiver.c' if target=='esp32c6' else MAIN/'targets'/target/'receiver.c'
-            source = path.read_text()
-            start = source.index('static void prepare_rx(void) {')
-            prepare = source[start:source.index('\n}', start)+2]
-            with self.subTest(target=target):
-                self.compile_run(f'#define CONFIG_IDF_TARGET_{target.upper()} 1\n'+r'''
-#include <assert.h>
-#include <stdbool.h>
-bool rx_recalibration_stale(void) { return false; }
-void rx_recalibrate(unsigned mhz) {}
-#include <stdbool.h>
-static unsigned ckgen, frequency_mhz, setups, delays;
-static bool rx_ready;
-enum {rx_prep=3, WIFI_SECOND_CHAN_NONE=0};
-unsigned rom_chip_i2c_readReg(unsigned b,unsigned h,unsigned r){assert(h==1 && (NEW_SELECTOR ? b==0x62 && r==16 : b==0x65 && r==0));return ckgen;}
-void rom_chip_i2c_writeReg(unsigned b,unsigned h,unsigned r,unsigned v){assert(h==1 && (NEW_SELECTOR ? b==0x62 && r==16 : b==0x65 && r==0));ckgen=v;}
-#define rom1_chip_i2c_readReg rom_chip_i2c_readReg
-#define rom1_chip_i2c_writeReg rom_chip_i2c_writeReg
-#include "rx_lo.h"
-static void TUNE(unsigned f){assert(f==frequency_mhz);rx_lo_select(false);setups++;}
-static void check_normal(void){assert(!(ckgen&RX_LO_MASK));}
-#if CONFIG_IDF_TARGET_ESP32C6
-static void phy_chip_set_chan(unsigned f,unsigned mode){assert(mode==0);TUNE(f);}
-#endif
-static void on(unsigned v){assert(v==1);check_normal();}
-#define phy_stop_tx_tone on
-#define phy_rom_stop_tx_tone on
-#define stop_tx_tone on
-#define phy_pbus_workmode check_normal
-#define rom_pbus_workmode check_normal
-#define phy_pbus_xpd_tx_off check_normal
-#define rom_pbus_xpd_tx_off check_normal
-#define phy_pbus_xpd_rx_on on
-#define rom_pbus_xpd_rx_on on
-#define phy_set_rxclk_en on
-#define rom_set_rxclk_en on
-#define set_rxclk_en on
-#if CONFIG_IDF_TARGET_ESP32S3 || CONFIG_IDF_TARGET_ESP32C3
-enum { GAIN_MANUAL = 0, GAIN_HARDWARE = 1 };
-static unsigned gain_mode = GAIN_HARDWARE, gain_code;
-static bool gain_applied = true;
-static bool rx_gain_verified_check(unsigned index) { return true; }
-static void check_gain(void) {
-  assert((ckgen & RX_LO_MASK) == (rx_lo_plan(frequency_mhz).alternate ? RX_LO_MASK : 0));
-}
-#define gain_apply check_gain
-#else
-#define gain_apply check_normal
-#endif
-static void esp_rom_delay_us(unsigned n){assert(n==3000);delays++;}
-static void esp_wifi_set_channel(unsigned a,unsigned b){assert(0);}
-static void force_rx_gain(unsigned a,unsigned b,unsigned c){assert(0);}
-'''.replace('TUNE',tune).replace('NEW_SELECTOR', '1' if target in ('esp32c2','esp32c6') else '0')+prepare+r'''
-int main(void){
- const unsigned frequencies[]={2412,2000,2001,1841,1842,2209,2210,2004,2484,6000};
- for(unsigned value=0;value<256;value++){
-  ckgen=value;rx_lo_select(true);assert(ckgen==(value|RX_LO_MASK));
-  rx_lo_select(false);assert(ckgen==(value&~RX_LO_MASK));
- }
- for(unsigned n=0;n<sizeof(frequencies)/sizeof(frequencies[0]);n++){
-  frequency_mhz=frequencies[n];rx_ready=false;ckgen=0xe3;
-  unsigned before=setups;prepare_rx();
-  assert(rx_ready && setups==before+1);
-  assert(ckgen==(rx_lo_plan(frequency_mhz).alternate?(0xe3|RX_LO_MASK):0xe3));
-  before=delays;prepare_rx();assert(delays==before);
- }
-}
-''')
-
-    def test_s2_capacitor_search_and_failure_restore(self):
-        self.compile_run(r'''
-#include <assert.h>
-#include <stdbool.h>
-bool rx_recalibration_stale(void) { return false; }
-void rx_recalibrate(unsigned mhz) {}
-#include <stdbool.h>
-static unsigned regs[16], steps, scenario;
-unsigned rom_chip_i2c_readReg(unsigned b,unsigned h,unsigned r){
- assert(b==0x62 && h==1 && r<16);
- if(r==12){
-  unsigned cap=regs[1]+((regs[2]&16)<<4);
-  assert((regs[11]&64) && (regs[0]&128));
-  bool locked=scenario==0?((cap>=10 && cap<=11)||(cap>=254 && cap<=262)):
-              scenario==1?(cap>=509):false;
-  return locked?0:4;
- }
- return regs[r];
-}
-void rom_chip_i2c_writeReg(unsigned b,unsigned h,unsigned r,unsigned v){
- assert(b==0x62 && h==1 && r<16 && v<256);regs[r]=v;
-}
-void esp_rom_delay_us(unsigned n){assert(n==20);steps++;}
-#include "targets/esp32s2/pll.h"
-int main(void){
- for(scenario=0;scenario<3;scenario++){
-  regs[0]=0x30;regs[1]=173;regs[2]=0x88;regs[11]=0x28;steps=0;
-  bool ok=s2_pll_calibrate();assert(ok==(scenario<2));
-  assert(steps==(ok?513:512));
-  if(ok){
-   assert(regs[1]+((regs[2]&16)<<4)==(scenario==0?258:510));
-   assert((regs[2]&~16u)==0x88 && regs[0]==0xb0 && regs[11]==0x68);
-  } else assert(regs[0]==0x30 && regs[1]==173 && regs[2]==0x88 && regs[11]==0x28);
- }
-}
-''')
-
-    def test_c5_bandwidth_mode_survives_prepare_and_retuning(self):
-        source = (MAIN/'families/c5_c6_c61/receiver.c').read_text()
-        prepare = source[source.index('static void prepare_rx(void) {'):source.index('#include "filter_probe.h"')]
-        self.compile_run(r'''
-#include <assert.h>
-#include <stdbool.h>
-bool rx_recalibration_stale(void) { return false; }
-void rx_recalibrate(unsigned mhz) {}
-#include <stdbool.h>
-#define CONFIG_IDF_TARGET_ESP32C5 1
-#define CONFIG_IDF_TARGET_ESP32C61 0
-#define CONFIG_IDF_TARGET_ESP32C6 0
-static unsigned frequency_mhz,rx_channel_mode,calls,calibrated,pll,last_mode;
-static bool rx_ready;
-static int rx_filter=-1;
-unsigned char phy_param[50]={[49]=2};
-void phy_set_chanfreq(unsigned f,unsigned m){calibrated=pll=f;last_mode=m;calls++;}
-void phy_set_rf_freq_offset(unsigned c,unsigned f,int o){assert(c==2 && o==0);pll=f;}
-void phy_stop_tx_tone(unsigned x){assert(x==1);}
-void phy_pbus_workmode(void){}
-void phy_pbus_xpd_tx_off(void){}
-void phy_pbus_xpd_rx_on(unsigned x){assert(x==1);}
-void phy_set_rxclk_en(unsigned x){assert(x==1);}
-void phy_rx_filter_mode(unsigned x){assert(x==12);}
-void gain_apply(void){}
-#include "targets/esp32c5/tuning.h"
-''' + prepare + r'''
-int main(void){
- for(unsigned mode=0;mode<=1;mode++)for(unsigned f=2300;f<=5500;f+=3200){
-  frequency_mhz=f;rx_channel_mode=mode;rx_ready=false;
-  unsigned before=calls;prepare_rx();
-  assert(calls==before+1 && last_mode==mode && pll==f && rx_ready);
-  assert(calibrated==f);
-  prepare_rx();assert(calls==before+1);
- }
- rx_filter=12;rx_ready=false;prepare_rx();assert(last_mode==1);
-}
-''')
-
-    def test_s2_s3_s31_production_parsers(self):
-        stub = r'''
-#include <assert.h>
-#include <stdbool.h>
-bool rx_recalibration_stale(void) { return false; }
-void rx_recalibrate(unsigned mhz) {}
-#include <stdbool.h>
-#include <stdint.h>
-#include <inttypes.h>
-#include <stdarg.h>
-#include <stdio.h>
-#include <string.h>
-#include "rx_tuning.h"
-#include "rx_bandwidth.h"
-#define S2_FREQ_MIN RX_FREQ_MIN
-#define S2_FREQ_MAX RX_FREQ_MAX
-#define S3_FREQ_MIN RX_FREQ_MIN
-#define S3_FREQ_MAX RX_FREQ_MAX
-#define IQ_WORDS 16380u
-#define BURST_SERIAL_UART 1
-#define RX_GAIN 0
-#define REG_READ(r) 0u
-#define REG_WRITE(r,v) ((void)(v))
-static unsigned gain_init, gain_threshold;
-static void phy_set_txclk_en(unsigned on) {}
-static void burst_gain_mirror(int gain) {}
-static unsigned frequency_mhz,gain_max=72,gain_code;
-static bool rx_ready,hardware_agc;
-static int rx_filter;
-static char response[256];
-#define spectrum_acquire NULL
-static bool s31_spectrum_command(const char *s){return false;}
-static bool spectrum_command(const char *s,unsigned f,void *acquire){return false;}
-static bool ring_test(const char *s){return false;}
-static void reply(const char *fmt,...){va_list a;va_start(a,fmt);vsnprintf(response,sizeof(response),fmt,a);va_end(a);}
-static int burst_serial_port(void){return 1;}
-static unsigned burst_serial_baud(void){return 2000000;}
-static bool gain_command(const char *s){return false;}
-static bool ring_command(const char *s){return false;}
-static bool burst_version_command(const char *s) { return false; }
-static bool burst_gpio_command(const char *s){return false;}
-static bool limits_command(const char *s){return false;}
-static bool capture(unsigned n,unsigned d,unsigned f){return true;}
-static bool capture_rate(unsigned n,unsigned d,unsigned f){return true;}
-static void prepare_rx(void){rx_ready=true;}
-#include "rx_tuning.h"
-static bool frequency_valid(unsigned m){return m>=RX_FREQ_MIN && m<=RX_FREQ_MAX;}
-static void apply_gain(void){}
-static void s31_tune(unsigned f){assert(frequency_mhz==f);}
-static void vTaskDelay(unsigned t){}
-static unsigned rom_chip_i2c_readReg(unsigned a,unsigned b,unsigned c){return 0;}
-static unsigned phy_i2c_readReg(unsigned a,unsigned b,unsigned c){return 0;}
-'''
-        for target in ['esp32s2','esp32s3','esp32s31']:
-            with self.subTest(target=target):
-                target_dir=MAIN/'targets'/target
-                if target=='esp32s31':
-                    target_dir /= 'burst'
-                source=(target_dir/'receiver.c').read_text()
-                name='command' if target=='esp32s31' else 'handle_command'
-                start=source.find('#define BURST_ID')
-                if start<0: start=source.index('static void '+name+'(')
-                handler=source[start:source.index('void app_main(')]
-                self.compile_run(f'#define CONFIG_IDF_TARGET_{target.upper()} 1\n'+stub+handler+r'''
-static void send(const char *s){char line[128];snprintf(line,sizeof(line),"%s",s);HANDLER(line);}
-int main(void){
- send("CAPS");assert(strstr(response,"TUNEEXT"));
-#if CONFIG_IDF_TARGET_ESP32S31
- assert(strstr(response," SPEC ") && strstr(response," SPECN ") && strstr(response," SPECCAPS "));
-#endif
- send("RANGE?");assert(!strcmp(response,"RANGE 100 6000 1\n"));
- for(unsigned f=100;f<=6000;f++){
-  char cmd[40];snprintf(cmd,sizeof(cmd),"FREQ %u",f);send(cmd);
-  assert(!strcmp(response,"OK\n") && frequency_mhz==f);
- }
- const char *invalid[]={"FREQ 99","FREQ 6001","FREQ 2612.5","FREQ -1","FREQ 2612 junk"};
- for(unsigned j=0;j<sizeof(invalid)/sizeof(invalid[0]);j++){send(invalid[j]);assert(!strcmp(response,"ERR command\n"));}
-}
-'''.replace('HANDLER',name))
+YªçŠx-®éÜj×¢ëiºÚ+Š§j[h‘éÜ¢éíç=N‹Z–‹­¦ëeŠw¬Ôˆˆ‰!½ÍÐ¡•­Ì½˜ÁÉ½‘ÕÑ¥½¸ÑÕ¹¥¹œ¡•±Á•ÉÌ½Á…ÉÍ•ÉÌì¹¼I¡…É‘Ý…É”¥ÌÕÍ•¸ˆˆˆ)™É½´Á…Ñ¡±¥ˆ¥µÁ½ÉÐA…Ñ )¥µÁ½ÉÐÍ¡ÕÑ¥°)¥µÁ½ÉÐÍÕ‰ÁÉ½•ÍÌ)¥µÁ½ÉÐÑ•µÁ™¥±”)¥µÁ½ÉÐÕ¹¥ÑÑ•ÍÐ()5%8€ôA…Ñ ¡}}™¥±•}|¤¹É•Í½±Ù” ¤¹Á…É•¹ÑÍlÅt€¼€µ…¥¸œ()Õ¹¥ÑÑ•ÍÐ¹Í­¥ÁU¹±•ÍÌ¡Í¡ÕÑ¥°¹Ý¡¥  Œœ¤°€!½ÍÐ½µÁ¥±•ÈÕ¹…Ù…¥±…‰±”œ¤)±…ÍÌQÕ¹¥¹œ¡Õ¹¥ÑÑ•ÍÐ¹Q•ÍÑ…Í”¤è(€€€‘•˜½µÁ¥±•}ÉÕ¸¡Í•±˜°Í½ÕÉ”¤è(€€€€€€€Ý¥Ñ Ñ•µÁ™¥±”¹Q•µÁ½É…Éå¥É•Ñ½Éä ¤…ÌÑµÀè(€€€€€€€€€€€Œ€ôA…Ñ ¡ÑµÀ¤€¼€¡•¬¹Œœ(€€€€€€€€€€€•á”€ôA…Ñ ¡ÑµÀ¤€¼€¡•¬œ(€€€€€€€€€€€Œ¹ÝÉ¥Ñ•}Ñ•áÐ¡Í½ÕÉ”¤(€€€€€€€€€€€ÍÕ‰ÁÉ½•ÍÌ¹ÉÕ¸¡lŒœ°€œµÍÑõŒÄÄœ°€œµ]•ÉÉ½Èõ¥µÁ±¥¥Ðµ™Õ¹Ñ¥½¸µ‘•±…É…Ñ¥½¸œ°(€€€€€€€€€€€€€€€€€€€€€€€€€€€€œµ$œ­ÍÑÈ¡5%8¼½µµ½¸œ¤°€œµ$œ­ÍÑÈ¡5%8¤°ÍÑÈ¡Œ¤°€œµ¼œ°ÍÑÈ¡•á”¥t°¡•¬õQÉÕ”¤(€€€€€€€€€€€ÍÕ‰ÁÉ½•ÍÌ¹ÉÕ¸¡mÍÑÈ¡•á”¥t°¡•¬õQÉÕ”¤((€€€‘•˜Ñ•ÍÑ}ŒÕ}•á…Ñ}™É•ÅÕ•¹å}…¹‘}‰…¹‘Ý¥‘Ñ¡}µ½‘”¡Í•±˜¤è(€€€€€€€Í•±˜¹½µÁ¥±•}ÉÕ¸¡Èœœœ(¥¹±Õ‘”€ñ…ÍÍ•ÉÐ¹ ø)ÍÑ…Ñ¥ŒÕ¹Í¥¹•ÑÕ¹•°Í•±•Ñ•‘}µ½‘”ì)Ù½¥Á¡å}Í•Ñ}¡…¹™É•Ä¡Õ¹Í¥¹•˜°Õ¹Í¥¹•µ½‘”¤ìÑÕ¹•õ˜ìÍ•±•Ñ•‘}µ½‘”õµ½‘”ìô(¥¹±Õ‘”€‰Ñ…É•ÑÌ½•ÍÀÌÉŒÔ½ÑÕ¹¥¹œ¹ ˆ)¥¹Ðµ…¥¸¡Ù½¥¤ì(€€€™½È€¡Õ¹Í¥¹•µ½‘”ôÀìµ½‘”ðôÄìµ½‘”¬¬¤(€€€€€€€™½È€¡Õ¹Í¥¹•µ¡èôÄÀÀìµ¡èðôØÀÀÀìµ¡è¬¬¤ì(€€€€€€€€€€€ŒÕ}Í•Ñ}¡…¸¡µ¡è±µ½‘”¤ì(€€€€€€€€€€€…ÍÍ•ÉÐ¡ÑÕ¹•ôõµ¡è€˜˜Í•±•Ñ•‘}µ½‘”ôõµ½‘”¤ì(€€€€€€€ô)ô(œœœ¤((€€€‘•˜Ñ•ÍÑ}É••¥Ù•}™É•ÅÕ•¹å}µ…ÁÍ}Ñ½}•…¡}¡¥Á}Á±°¡Í•±˜¤è(€€€€€€€ÍÑÕˆ€ôÈœœœ(¥¹±Õ‘”€ñ…ÍÍ•ÉÐ¹ ø(¥¹±Õ‘”€ñÍÑ‘‰½½°¹ ø)‰½½°Éá}É•…±¥‰É…Ñ¥½¹}ÍÑ…±”¡Ù½¥¤ìÉ•ÑÕÉ¸™…±Í”ìô)Ù½¥Éá}É•…±¥‰É…Ñ”¡Õ¹Í¥¹•µ¡è¤íô(¥¹±Õ‘”€ñÍÑ‘‰½½°¹ ø(¥¹±Õ‘”€ñÍÑ‘¥¹Ð¹ ø(¥¹±Õ‘”€‰Éá}ÑÕ¹¥¹œ¹ ˆ)ÍÑ…Ñ¥ŒÕ¹Í¥¹•…±¥‰É…Ñ•°Á±°°ÝÉ¥Ñ•Ìì)ÍÑ…Ñ¥Œ¥¹ÐÁ±±}½™™Í•Ðì)ÍÑ…Ñ¥ŒÕ¹Í¥¹•­•¸ôÁàØÌ°…ÀôÁáˆÀì)Õ¹Í¥¹•É…µ}¡¥Á}¤É}É•…‘I•œ¡Õ¹Í¥¹•ˆ±Õ¹Í¥¹• ±Õ¹Í¥¹•È¥í…ÍÍ•ÉÐ¡ÈôôÀ¤í…ÍÍ•ÉÐ ¡ˆôôÁàØÔ€˜˜ ôôÐ¥ñð¡ˆôôÁàØÈ€˜˜ ôôÄ¤¤íÉ•ÑÕÉ¸ˆôôÁàØÔý­•¸é…Àíô)Ù½¥É…µ}¡¥Á}¤É}ÝÉ¥Ñ•I•œ¡Õ¹Í¥¹•ˆ±Õ¹Í¥¹• ±Õ¹Í¥¹•È±Õ¹Í¥¹•Ø¥í…ÍÍ•ÉÐ¡ÈôôÀ¤í…ÍÍ•ÉÐ ¡ˆôôÁàØÔ€˜˜ ôôÐ¥ñð¡ˆôôÁàØÈ€˜˜ ôôÄ¤¤í¥˜¡ˆôôÁàØÔ¥­•¸õØí•±Í”…ÀõØíô)Õ¹Í¥¹•É½µ}¡¥Á}¤É}É•…‘I•œ¡Õ¹Í¥¹•ˆ±Õ¹Í¥¹• ±Õ¹Í¥¹•È¥í…ÍÍ•ÉÐ¡ ôôÄ€˜˜€ ¡ˆôôÁàØÔ€˜˜ÈôôÀ¥ñð¡ˆôôÁàØÈ€˜˜ÈôôÄØ¤¤¤íÉ•ÑÕÉ¸­•¸íô)Ù½¥É½µ}¡¥Á}¤É}ÝÉ¥Ñ•I•œ¡Õ¹Í¥¹•ˆ±Õ¹Í¥¹• ±Õ¹Í¥¹•È±Õ¹Í¥¹•Ø¥í…ÍÍ•ÉÐ¡ ôôÄ€˜˜€ ¡ˆôôÁàØÔ€˜˜ÈôôÀ¥ñð¡ˆôôÁàØÈ€˜˜ÈôôÄØ¤¤¤í­•¸õØíô(‘•™¥¹”É½´Å}¡¥Á}¤É}É•…‘I•œÉ½µ}¡¥Á}¤É}É•…‘I•œ(‘•™¥¹”É½´Å}¡¥Á}¤É}ÝÉ¥Ñ•I•œÉ½µ}¡¥Á}¤É}ÝÉ¥Ñ•I•œ)Õ¹Í¥¹•Á¡å}¤É}É•…‘I•œ¡Õ¹Í¥¹•ˆ±Õ¹Í¥¹• ±Õ¹Í¥¹•È¥í…ÍÍ•ÉÐ¡ˆôôÁàØÈ€˜˜ ôôÄ€˜˜ÈôôÄÈ¤íÉ•ÑÕÉ¸€Àíô)Ù½¥Á¡å}¤É}ÝÉ¥Ñ•I•œ¡Õ¹Í¥¹•ˆ±Õ¹Í¥¹• ±Õ¹Í¥¹•È±Õ¹Í¥¹•Ø¥í…ÍÍ•ÉÐ À¤íô)Ù½¥•ÍÁ}É½µ}‘•±…å}ÕÌ¡Õ¹Í¥¹•ÕÌ¥ì¡Ù½¥¥ÕÌíô)Õ¹Í¥¹•¡…ÈÁ¡å}Á…É…µlÔÁt€ôílÐåtôÉôì)Ù½¥Á¡å}¡¥Á}Í•Ñ}¡…¸¡Õ¹Í¥¹•˜±Õ¹Í¥¹•´¥í…ÍÍ•ÉÐ¡´ôôÀ¤í…±¥‰É…Ñ•õÁ±°õ˜íô)Ù½¥¡¥Á}ØÝ}Í•Ñ}¡…¸¡Õ¹Í¥¹•˜±Õ¹Í¥¹•´¥íÁ¡å}¡¥Á}Í•Ñ}¡…¸¡˜±´¤íô)Ù½¥Í•Ñ}¡…¹™É•Ä¡Õ¹Í¥¹•˜±Õ¹Í¥¹•´¥íÁ¡å}¡¥Á}Í•Ñ}¡…¸¡˜±´¤íô)Ù½¥Á¡å}Í•Ñ}¡…¹™É•Ä¡Õ¹Í¥¹•˜±Õ¹Í¥¹•´¥íÁ¡å}¡¥Á}Í•Ñ}¡…¸¡˜±´¤íô)Ù½¥Á¡å}Í•Ñ}™É•Ä¡Õ¹Í¥¹•˜±¥¹Ð¼¥íÁ±°õ˜íÁ±±}½™™Í•Ðõ¼íÝÉ¥Ñ•Ì¬¬íô)Ù½¥Í•Ñ}É™}™É•Å}½™™Í•Ð¡Õ¹Í¥¹•Œ±Õ¹Í¥¹•˜±¥¹Ð¼¥í…ÍÍ•ÉÐ¡ŒôôÀ¤íÁ¡å}Í•Ñ}™É•Ä¡˜±¼¤íô)Ù½¥É½µ}Í•Ñ}É™}™É•Å}½™™Í•Ð¡Õ¹Í¥¹•Œ±Õ¹Í¥¹•˜±¥¹Ð¼¥í…ÍÍ•ÉÐ¡ŒôôÀ¤íÁ¡å}Í•Ñ}™É•Ä¡˜±¼¤íô)Ù½¥Á¡å}Í•Ñ}É™}™É•Å}½™™Í•Ð¡Õ¹Í¥¹•Œ±Õ¹Í¥¹•˜±¥¹Ð¼¥í…ÍÍ•ÉÐ¡ŒôõÁ¡å}Á…É…µlÐåt¤íÁ¡å}Í•Ñ}™É•Ä¡˜±¼¤íô)Õ¹Í¥¹•ÉÑ}±­}áÑ…±}™É•Å}•Ð¡Ù½¥¥íÉ•ÑÕÉ¸€ÐÀíô(œœœ(€€€€€€€¡•±Á•ÉÌ€ôíô(€€€€€€€™½ÈÑ…É•Ð°ÍÑ…ÉÐ°•¹°…±°¥¸l(€€€€€€€€€€€€ •ÍÀÌÈœ°€ÍÑ…Ñ¥ŒÙ½¥ÑÕ¹•}Éà œ°€œ‘•™¥¹”%E}	UHœ°€ÑÕ¹•}Éà¡˜¤œ¤°(€€€€€€€€€€€€ •ÍÀÌÉŒÈœ°€ÍÑ…Ñ¥ŒÙ½¥ÑÕ¹•}Éà œ°€œ‘•™¥¹”Í•¹‘}‰åÑ•Ìœ°€ÑÕ¹•}Éà¡˜¤œ¤°(€€€€€€€€€€€€ •ÍÀÌÉ Èœ°€ÍÑ…Ñ¥ŒÙ½¥ÑÕ¹•}Éà œ°€œ‘•™¥¹”Í•¹‘}‰åÑ•Ìœ°€ÑÕ¹•}Éà¡˜¤œ¤°(€€€€€€€€€€€€ •ÍÀÌÉŒÌœ°€ÍÑ…Ñ¥ŒÙ½¥ÑÕ¹•}Éà œ°€œ‘•™¥¹”Í•¹‘}‰åÑ•Ìœ°€ÑÕ¹•}Éà¡˜¤œ¤°(€€€€€€€€€€€€ •ÍÀÌÉÌÈœ°€ÍÑ…Ñ¥ŒÙ½¥ÌÉ}ÑÕ¹” œ°€œ‘•™¥¹”LÉ}IE}5%8œ°€ÌÉ}ÑÕ¹”¡˜¤œ¤°(€€€€€€€€€€€€ •ÍÀÌÉÌÌœ°€ÍÑ…Ñ¥ŒÙ½¥ÌÍ}ÑÕ¹” œ°€œ‘•™¥¹”LÍ}IE}5%8œ°€ÌÍ}ÑÕ¹”¡˜¤œ¤°(€€€€€€€tè(€€€€€€€€€€€Í½ÕÉ”€ô€¡5%8¼Ñ…É•ÑÌœ½Ñ…É•Ð¼É••¥Ù•È¹Œœ¤¹É•…‘}Ñ•áÐ ¤(€€€€€€€€€€€¡•±Á•ÉÍmÑ…É•Ñt€ô€¡Í½ÕÉ•mÍ½ÕÉ”¹¥¹‘•à¡ÍÑ…ÉÐ°Í½ÕÉ”¹¥¹‘•à¡ÍÑ…ÉÐ¤¬Ä¤¥˜Ñ…É•Ð€ôô€‰•ÍÀÌÈˆ•±Í”Í½ÕÉ”¹¥¹‘•à¡ÍÑ…ÉÐ¤éÍ½ÕÉ”¹¥¹‘•à¡•¹¥t°…±°¤(€€€€€€€Í½ÕÉ”€ô€¡5%8¼Ñ…É•ÑÌ½•ÍÀÌÉŒØ½¡¥À¹ œ¤¹É•…‘}Ñ•áÐ ¤(€€€€€€€¡•±Á•ÉÍl•ÍÀÌÉŒØt€ô€¡Í½ÕÉ•mÍ½ÕÉ”¹¥¹‘•à ÍÑ…Ñ¥ŒÙ½¥ŒÙ}Í•Ñ}¡…¸ œ¤éÍ½ÕÉ”¹¥¹‘•à œ‘•™¥¹”Á¡å}¡¥Á}Í•Ñ}¡…¸œ¥t°€ŒÙ}Í•Ñ}¡…¸¡˜°À¤œ¤(€€€€€€€™½ÈÑ…É•Ð°…±°¥¸l •ÍÀÌÉŒÔœ°ŒÕ}Í•Ñ}¡…¸¡˜°À¤œ¤°€ •ÍÀÌÉŒØÄœ°ŒØÅ}Í•Ñ}¡…¸¡˜°À¤œ¤°€ •ÍÀÌÉÌÌÄœ°ÌÌÅ}ÑÕ¹”¡˜¤œ¥tè(€€€€€€€€€€€¡•±Á•ÉÍmÑ…É•Ñt€ô€¡˜œ¥¹±Õ‘”€‰Ñ…É•ÑÌ½íÑ…É•Ñô½ÑÕ¹¥¹œ¹ ‰q¸œ°…±°¤(€€€€€€€™½ÈÑ…É•Ð°€¡¡•±Á•È°…±°¤¥¸¡•±Á•ÉÌ¹¥Ñ•µÌ ¤è(€€€€€€€€€€€Ý¥Ñ Í•±˜¹ÍÕ‰Q•ÍÐ¡Ñ…É•ÐõÑ…É•Ð¤è(€€€€€€€€€€€€€€€±¼€ôÑ…É•Ð¥¸€ •ÍÀÌÈœ°•ÍÀÌÉÌÈœ°•ÍÀÌÉÌÌœ°•ÍÀÌÉŒÈœ°•ÍÀÌÉŒÌœ°•ÍÀÌÉŒØœ¤(€€€€€€€€€€€€€€€Í•ÑÕÀ€ô˜œ‘•™¥¹”=9%}%}QIQ}íÑ…É•Ð¹ÕÁÁ•È ¥ô€Åq¸œ(€€€€€€€€€€€€€€€Í•ÑÕÀ€¬ô€œ¥¹±Õ‘”€‰Éá}±¼¹ ‰q¸œ¥˜±¼•±Í”€œœ(€€€€€€€€€€€€€€€¥˜Ñ…É•Ðôô•ÍÀÌÉÌÈœéÍ•ÑÕÀ€¬ô€ÍÑ…Ñ¥Œ‰½½°ÌÉ}Á±±}…±¥‰É…Ñ”¡Ù½¥¥íÉ•ÑÕÉ¸ÑÉÕ”íõq¸œ(€€€€€€€€€€€€€€€Í•±˜¹½µÁ¥±•}ÉÕ¸¡ÍÑÕˆ­Í•ÑÕÀ­¡•±Á•È­Èœœœ)¥¹Ðµ…¥¸¡Ù½¥¥ì(…ÍÍ•ÉÐ …Éá}™É•ÅÕ•¹å}Ù…±¥ ää¤€˜˜€…Éá}™É•ÅÕ•¹å}Ù…±¥ ØÀÀÄ¤¤ì(™½È¡Õ¹Í¥¹•˜ôÄÀÀí˜ðôØÀÀÀí˜¬¬¥ì(€…ÍÍ•ÉÐ¡Éá}™É•ÅÕ•¹å}Ù…±¥¡˜¤¤ì(€10ì(€Õ¹Í¥¹••áÁ•Ñ•‘}­¡èõ˜¨ÄÀÀÁÔì(¥˜=9%}%}QIQ}M@ÌÈñð=9%}%}QIQ}M@ÌÉLÈñð=9%}%}QIQ}M@ÌÉLÌñð=9%}%}QIQ}M@ÌÉÌñð=9%}%}QIQ}M@ÌÉÈñð=9%}%}QIQ}M@ÌÉØ(€¥˜¡˜øôÄàÐÈ€˜˜˜ðÈÈÄÀ¥•áÁ•Ñ•‘}­¡èõ˜¨ÄÈÀÁÔì(€…ÍÍ•ÉÐ¡­•¸ôôÁàØÌ¤ì€¼¨…±¥‰É…Ñ¥½¸µÕÍÐ±•…Ù”Ñ¡”Í•±•Ñ½È¥¸¹½Éµ…°µ½‘”¸€¨¼(•¹‘¥˜(¥˜=9%}%}QIQ}M@ÌÈ(€¥¹ÐØÑ}Ð•ÉÉ½Èô ¡¥¹ÐØÑ}Ð¥Á±°¨ÄÀÈÐ­Á±±}½™™Í•Ð¤¨ÄÀÀÀ´¡¥¹ÐØÑ}Ð¥•áÁ•Ñ•‘}­¡è¨ÄÀÈÐì(€…ÍÍ•ÉÐ¡•ÉÉ½Èøô´ÔÀÀ€˜˜•ÉÉ½ÈðôÔÀÀ¤ì(€¥˜¡Á±°„ôÈÐÄÈ¥…ÍÍ•ÉÐ „¡…À˜ÄÈà¤¤ì(•±Í”(€…ÍÍ•ÉÐ¡Á±°¨ÄÀÀÁÔ­Á±±}½™™Í•Ðôõ•áÁ•Ñ•‘}­¡è¤ì(•¹‘¥˜(€‰½½°¡…¹¹•°ô¡˜øôÈÐÄÈ€˜˜˜ðôÈÐÜÈ€˜˜€¡˜´ÈÐÄÈ¤”ÔôôÀ¥ññ˜ôôÈÐàÐì(€…ÍÍ•ÉÐ¡…±¥‰É…Ñ•ôõaAQ¤ì(ô(¥˜=9%}%}QIQ}M@ÌÉLÌ(™½È¡¥¹Ð½™™Í•Ðô´ÄÀÀí½™™Í•ÐðôÄÀÀí½™™Í•Ð¬ôÄÀÀ¥ì(€ÌÍ}™½™Ìõ½™™Í•Ðì(€Á±±}½™™Í•ÐôÀì(€ÌÍ}ÑÕ¹” ÈÐÄÈ¤ì(€…ÍÍ•ÉÐ¡Á±°ôôÈÐÄÈ€˜˜Á±±}½™™Í•Ðôõ½™™Í•Ð¤ì(€ÌÍ}ÑÕ¹” ÈÀÀÄ¤ì(€…ÍÍ•ÉÐ¡Á±°ôôÈÐÀÄ€˜˜Á±±}½™™Í•ÐôôÈÀÀ­½™™Í•Ð¤ì(€…ÍÍ•ÉÐ¡­•¸ôôÁàØÌ¤ì(ô(•¹‘¥˜(¥˜€…=9%}%}QIQ}M@ÌÉÔ(…ÍÍ•ÉÐ¡ÝÉ¥Ñ•ÌøÔàÀÀ¤ì(•¹‘¥˜)ô(œœœ¹É•Á±…” 10œ±…±°¤¹É•Á±…” aAQœ°˜œ¥˜Ñ…É•Ðôô•ÍÀÌÉŒÔœ•±Í”€œ¡¡…¹¹•°ý˜èÈÐÄÉÔ¤œ¤¤((€€€‘•˜Ñ•ÍÑ}…±Ñ•É¹…Ñ•}±½}Í•ÑÕÁ}…¹‘}É•ÑÕÉ¹}Ñ½}¹½Éµ…°¡Í•±˜¤è(€€€€€€€™½ÈÑ…É•Ð°ÑÕ¹”¥¸l •ÍÀÌÉÌÈœ°€ÌÉ}ÑÕ¹”œ¤°€ •ÍÀÌÉÌÌœ°€ÌÍ}ÑÕ¹”œ¤°€ •ÍÀÌÉŒÌœ°€ÑÕ¹•}Éàœ¤°€ •ÍÀÌÉŒÈœ°€ÑÕ¹•}Éàœ¤°€ •ÍÀÌÉŒØœ°€ŒÙ}ÑÕ¹”œ¥tè(€€€€€€€€€€€Á…Ñ €ô5%8¼™…µ¥±¥•Ì½ŒÕ}ŒÙ}ŒØÄ½É••¥Ù•È¹Œœ¥˜Ñ…É•Ðôô•ÍÀÌÉŒØœ•±Í”5%8¼Ñ…É•ÑÌœ½Ñ…É•Ð¼É••¥Ù•È¹Œœ(€€€€€€€€€€€Í½ÕÉ”€ôÁ…Ñ ¹É•…‘}Ñ•áÐ ¤(€€€€€€€€€€€ÍÑ…ÉÐ€ôÍ½ÕÉ”¹¥¹‘•à ÍÑ…Ñ¥ŒÙ½¥ÁÉ•Á…É•}Éà¡Ù½¥¤ìœ¤(€€€€€€€€€€€ÁÉ•Á…É”€ôÍ½ÕÉ•mÍÑ…ÉÐéÍ½ÕÉ”¹¥¹‘•à q¹ôœ°ÍÑ…ÉÐ¤¬Ét(€€€€€€€€€€€Ý¥Ñ Í•±˜¹ÍÕ‰Q•ÍÐ¡Ñ…É•ÐõÑ…É•Ð¤è(€€€€€€€€€€€€€€€Í•±˜¹½µÁ¥±•}ÉÕ¸¡˜œ‘•™¥¹”=9%}%}QIQ}íÑ…É•Ð¹ÕÁÁ•È ¥ô€Åq¸œ­Èœœœ(¥¹±Õ‘”€ñ…ÍÍ•ÉÐ¹ ø(¥¹±Õ‘”€ñÍÑ‘‰½½°¹ ø)‰½½°Éá}É•…±¥‰É…Ñ¥½¹}ÍÑ…±”¡Ù½¥¤ìÉ•ÑÕÉ¸™…±Í”ìô)Ù½¥Éá}É•…±¥‰É…Ñ”¡Õ¹Í¥¹•µ¡è¤íô(¥¹±Õ‘”€ñÍÑ‘‰½½°¹ ø)ÍÑ…Ñ¥ŒÕ¹Í¥¹•­•¸°™É•ÅÕ•¹å}µ¡è°Í•ÑÕÁÌ°‘•±…åÌì)ÍÑ…Ñ¥Œ‰½½°Éá}É•…‘äì)•¹Õ´íÉá}ÁÉ•ÀôÌ°]%%}M=9}!9}9=9ôÁôì)Õ¹Í¥¹•É½µ}¡¥Á}¤É}É•…‘I•œ¡Õ¹Í¥¹•ˆ±Õ¹Í¥¹• ±Õ¹Í¥¹•È¥í…ÍÍ•ÉÐ¡ ôôÄ€˜˜€¡9]}M1Q=H€üˆôôÁàØÈ€˜˜ÈôôÄØ€èˆôôÁàØÔ€˜˜ÈôôÀ¤¤íÉ•ÑÕÉ¸­•¸íô)Ù½¥É½µ}¡¥Á}¤É}ÝÉ¥Ñ•I•œ¡Õ¹Í¥¹•ˆ±Õ¹Í¥¹• ±Õ¹Í¥¹•È±Õ¹Í¥¹•Ø¥í…ÍÍ•ÉÐ¡ ôôÄ€˜˜€¡9]}M1Q=H€üˆôôÁàØÈ€˜˜ÈôôÄØ€èˆôôÁàØÔ€˜˜ÈôôÀ¤¤í­•¸õØíô(‘•™¥¹”É½´Å}¡¥Á}¤É}É•…‘I•œÉ½µ}¡¥Á}¤É}É•…‘I•œ(‘•™¥¹”É½´Å}¡¥Á}¤É}ÝÉ¥Ñ•I•œÉ½·=¶‰žËkºwµçe}ÕÌ¡Õ¹Í¥¹•¸¥í…ÍÍ•ÉÐ¡¸ôôÌÀÀÀ¤í‘•±…åÌ¬¬íô)ÍÑ…Ñ¥ŒÙ½¥•ÍÁ}Ý¥™¥}Í•Ñ}¡…¹¹•°¡Õ¹Í¥¹•„±Õ¹Í¥¹•ˆ¥í…ÍÍ•ÉÐ À¤íô)ÍÑ…Ñ¥ŒÙ½¥™½É•}Éá}…¥¸¡Õ¹Í¥¹•„±Õ¹Í¥¹•ˆ±Õ¹Í¥¹•Œ¥í…ÍÍ•ÉÐ À¤íô(œœœ¹É•Á±…” QU9œ±ÑÕ¹”¤¹É•Á±…” 9]}M1Q=Hœ°€œÄœ¥˜Ñ…É•Ð¥¸€ •ÍÀÌÉŒÈœ°•ÍÀÌÉŒØœ¤•±Í”€œÀœ¤­ÁÉ•Á…É”­Èœœœ)¥¹Ðµ…¥¸¡Ù½¥¥ì(½¹ÍÐÕ¹Í¥¹•™É•ÅÕ•¹¥•ÍmtõìÈÐÄÈ°ÈÀÀÀ°ÈÀÀÄ°ÄàÐÄ°ÄàÐÈ°ÈÈÀä°ÈÈÄÀ°ÈÀÀÐ°ÈÐàÐ°ØÀÀÁôì(™½È¡Õ¹Í¥¹•Ù…±Õ”ôÀíÙ…±Õ”ðÈÔØíÙ…±Õ”¬¬¥ì(€­•¸õÙ…±Õ”íÉá}±½}Í•±•Ð¡ÑÉÕ”¤í…ÍÍ•ÉÐ¡­•¸ôô¡Ù…±Õ•ñIa}1=}5M,¤¤ì(€Éá}±½}Í•±•Ð¡™…±Í”¤í…ÍÍ•ÉÐ¡­•¸ôô¡Ù…±Õ”™ùIa}1=}5M,¤¤ì(ô(™½È¡Õ¹Í¥¹•¸ôÀí¸ñÍ¥é•½˜¡™É•ÅÕ•¹¥•Ì¤½Í¥é•½˜¡™É•ÅÕ•¹¥•ÍlÁt¤í¸¬¬¥ì(€™É•ÅÕ•¹å}µ¡èõ™É•ÅÕ•¹¥•Ím¹tíÉá}É•…‘äõ™…±Í”í­•¸ôÁá”Ìì(€Õ¹Í¥¹•‰•™½É”õÍ•ÑÕÁÌíÁÉ•Á…É•}Éà ¤ì(€…ÍÍ•ÉÐ¡Éá}É•…‘ä€˜˜Í•ÑÕÁÌôõ‰•™½É”¬Ä¤ì(€…ÍÍ•ÉÐ¡­•¸ôô¡Éá}±½}Á±…¸¡™É•ÅÕ•¹å}µ¡è¤¹…±Ñ•É¹…Ñ”ü Áá”ÍñIa}1=}5M,¤èÁá”Ì¤¤ì(€‰•™½É”õ‘•±…åÌíÁÉ•Á…É•}Éà ¤í…ÍÍ•ÉÐ¡‘•±…åÌôõ‰•™½É”¤ì(ô)ô(œœœ¤((€€€‘•˜Ñ•ÍÑ}ÌÉ}…Á…¥Ñ½É}Í•…É¡}…¹‘}™…¥±ÕÉ•}É•ÍÑ½É”¡Í•±˜¤è(€€€€€€€Í•±˜¹½µÁ¥±•}ÉÕ¸¡Èœœœ(¥¹±Õ‘”€ñ…ÍÍ•ÉÐ¹ ø(¥¹±Õ‘”€ñÍÑ‘‰½½°¹ ø)‰½½°Éá}É•…±¥‰É…Ñ¥½¹}ÍÑ…±”¡Ù½¥¤ìÉ•ÑÕÉ¸™…±Í”ìô)Ù½¥Éá}É•…±¥‰É…Ñ”¡Õ¹Í¥¹•µ¡è¤íô(¥¹±Õ‘”€ñÍÑ‘‰½½°¹ ø)ÍÑ…Ñ¥ŒÕ¹Í¥¹•É•ÍlÄÙt°ÍÑ•ÁÌ°Í•¹…É¥¼ì)Õ¹Í¥¹•É½µ}¡¥Á}¤É}É•…‘I•œ¡Õ¹Í¥¹•ˆ±Õ¹Í¥¹• ±Õ¹Í¥¹•È¥ì(…ÍÍ•ÉÐ¡ˆôôÁàØÈ€˜˜ ôôÄ€˜˜ÈðÄØ¤ì(¥˜¡ÈôôÄÈ¥ì(€Õ¹Í¥¹•…ÀõÉ•ÍlÅt¬ ¡É•ÍlÉt˜ÄØ¤ððÐ¤ì(€…ÍÍ•ÉÐ ¡É•ÍlÄÅt˜ØÐ¤€˜˜€¡É•ÍlÁt˜ÄÈà¤¤ì(€‰½½°±½­•õÍ•¹…É¥¼ôôÀü ¡…ÀøôÄÀ€˜˜…ÀðôÄÄ¥ñð¡…ÀøôÈÔÐ€˜˜…ÀðôÈØÈ¤¤è(€€€€€€€€€€€€€Í•¹…É¥¼ôôÄü¡…ÀøôÔÀä¤é™…±Í”ì(€É•ÑÕÉ¸±½­•üÀèÐì(ô(É•ÑÕÉ¸É•ÍmÉtì)ô)Ù½¥É½µ}¡¥Á}¤É}ÝÉ¥Ñ•I•œ¡Õ¹Í¥¹•ˆ±Õ¹Í¥¹• ±Õ¹Í¥¹•È±Õ¹Í¥¹•Ø¥ì(…ÍÍ•ÉÐ¡ˆôôÁàØÈ€˜˜ ôôÄ€˜˜ÈðÄØ€˜˜ØðÈÔØ¤íÉ•ÍmÉtõØì)ô)Ù½¥•ÍÁ}É½µ}‘•±…å}ÕÌ¡Õ¹Í¥¹•¸¥í…ÍÍ•ÉÐ¡¸ôôÈÀ¤íÍÑ•ÁÌ¬¬íô(¥¹±Õ‘”€‰Ñ…É•ÑÌ½•ÍÀÌÉÌÈ½Á±°¹ ˆ)¥¹Ðµ…¥¸¡Ù½¥¥ì(™½È¡Í•¹…É¥¼ôÀíÍ•¹…É¥¼ðÌíÍ•¹…É¥¼¬¬¥ì(€É•ÍlÁtôÁàÌÀíÉ•ÍlÅtôÄÜÌíÉ•ÍlÉtôÁàààíÉ•ÍlÄÅtôÁàÈàíÍÑ•ÁÌôÀì(€‰½½°½¬õÌÉ}Á±±}…±¥‰É…Ñ” ¤í…ÍÍ•ÉÐ¡½¬ôô¡Í•¹…É¥¼ðÈ¤¤ì(€…ÍÍ•ÉÐ¡ÍÑ•ÁÌôô¡½¬üÔÄÌèÔÄÈ¤¤ì(€¥˜¡½¬¥ì(€€…ÍÍ•ÉÐ¡É•ÍlÅt¬ ¡É•ÍlÉt˜ÄØ¤ððÐ¤ôô¡Í•¹…É¥¼ôôÀüÈÔàèÔÄÀ¤¤ì(€€…ÍÍ•ÉÐ ¡É•ÍlÉt™øÄÙÔ¤ôôÁààà€˜˜É•ÍlÁtôôÁáˆÀ€˜˜É•ÍlÄÅtôôÁàØà¤ì(€ô•±Í”…ÍÍ•ÉÐ¡É•ÍlÁtôôÁàÌÀ€˜˜É•ÍlÅtôôÄÜÌ€˜˜É•ÍlÉtôôÁààà€˜˜É•ÍlÄÅtôôÁàÈà¤ì(ô)ô(œœœ¤((€€€‘•˜Ñ•ÍÑ}ŒÕ}‰…¹‘Ý¥‘Ñ¡}µ½‘•}ÍÕÉÙ¥Ù•Í}ÁÉ•Á…É•}…¹‘}É•ÑÕ¹¥¹œ¡Í•±˜¤è(€€€€€€€Í½ÕÉ”€ô€¡5%8¼™…µ¥±¥•Ì½ŒÕ}ŒÙ}ŒØÄ½É••¥Ù•È¹Œœ¤¹É•…‘}Ñ•áÐ ¤(€€€€€€€ÁÉ•Á…É”€ôÍ½ÕÉ•mÍ½ÕÉ”¹¥¹‘•à ÍÑ…Ñ¥ŒÙ½¥ÁÉ•Á…É•}Éà¡Ù½¥¤ìœ¤éÍ½ÕÉ”¹¥¹‘•à œ¥¹±Õ‘”€‰™¥±Ñ•É}ÁÉ½‰”¹ ˆœ¥t(€€€€€€€Í•±˜¹½µÁ¥±•}ÉÕ¸¡Èœœœ(¥¹±Õ‘”€ñ…ÍÍ•ÉÐ¹ ø(¥¹±Õ‘”€ñÍÑ‘‰½½°¹ ø)‰½½°Éá}É•…±¥‰É…Ñ¥½¹}ÍÑ…±”¡Ù½¥¤ìÉ•ÑÕÉ¸™…±Í”ìô)Ù½¥Éá}É•…±¥‰É…Ñ”¡Õ¹Í¥¹•µ¡è¤íô(¥¹±Õ‘”€ñÍÑ‘‰½½°¹ ø(‘•™¥¹”=9%}%}QIQ}M@ÌÉÔ€Ä(‘•™¥¹”=9%}%}QIQ}M@ÌÉØÄ€À(‘•™¥¹”=9%}%}QIQ}M@ÌÉØ€À)ÍÑ…Ñ¥ŒÕ¹Í¥¹•™É•ÅÕ•¹å}µ¡è±Éá}¡…¹¹•±}µ½‘”±…±±Ì±…±¥‰É…Ñ•±Á±°±±…ÍÑ}µ½‘”ì)ÍÑ…Ñ¥Œ‰½½°Éá}É•…‘äì)ÍÑ…Ñ¥Œ¥¹ÐÉá}™¥±Ñ•Èô´Äì)Õ¹Í¥¹•¡…ÈÁ¡å}Á…É…µlÔÁtõílÐåtôÉôì)Ù½¥Á¡å}Í•Ñ}¡…¹™É•Ä¡Õ¹Í¥¹•˜±Õ¹Í¥¹•´¥í…±¥‰É…Ñ•õÁ±°õ˜í±…ÍÑ}µ½‘”õ´í…±±Ì¬¬íô)Ù½¥Á¡å}Í•Ñ}É™}™É•Å}½™™Í•Ð¡Õ¹Í¥¹•Œ±Õ¹Í¥¹•˜±¥¹Ð¼¥í…ÍÍ•ÉÐ¡ŒôôÈ€˜˜¼ôôÀ¤íÁ±°õ˜íô)Ù½¥Á¡å}ÍÑ½Á}Ñá}Ñ½¹”¡Õ¹Í¥¹•à¥í…ÍÍ•ÉÐ¡àôôÄ¤íô)Ù½¥Á¡å}Á‰ÕÍ}Ý½É­µ½‘”¡Ù½¥¥íô)Ù½¥Á¡å}Á‰ÕÍ}áÁ‘}Ñá}½™˜¡Ù½¥¥íô)Ù½¥Á¡å}Á‰ÕÍ}áÁ‘}Éá}½¸¡Õ¹Í¥¹•à¥í…ÍÍ•ÉÐ¡àôôÄ¤íô)Ù½¥Á¡å}Í•Ñ}Éá±­}•¸¡Õ¹Í¥¹•à¥í…ÍÍ•ÉÐ¡àôôÄ¤íô)Ù½¥Á¡å}Éá}™¥±Ñ•É}µ½‘”¡Õ¹Í¥¹•à¥í…ÍÍ•ÉÐ¡àôôÄÈ¤íô)Ù½¥…¥¹}…ÁÁ±ä¡Ù½¥¥íô(¥¹±Õ‘”€‰Ñ…É•ÑÌ½•ÍÀÌÉŒÔ½ÑÕ¹¥¹œ¹ ˆ(œœœ€¬ÁÉ•Á…É”€¬Èœœœ)¥¹Ðµ…¥¸¡Ù½¥¥ì(™½È¡Õ¹Í¥¹•µ½‘”ôÀíµ½‘”ðôÄíµ½‘”¬¬¥™½È¡Õ¹Í¥¹•˜ôÈÌÀÀí˜ðôÔÔÀÀí˜¬ôÌÈÀÀ¥ì(€™É•ÅÕ•¹å}µ¡èõ˜íÉá}¡…¹¹•±}µ½‘”õµ½‘”íÉá}É•…‘äõ™…±Í”ì(€Õ¹Í¥¹•‰•™½É”õ…±±ÌíÁÉ•Á…É•}Éà ¤ì(€…ÍÍ•ÉÐ¡…±±Ìôõ‰•™½É”¬Ä€˜˜±…ÍÑ}µ½‘”ôõµ½‘”€˜˜Á±°ôõ˜€˜˜Éá}É•…‘ä¤ì(€…ÍÍ•ÉÐ¡…±¥‰É…Ñ•ôõ˜¤ì(€ÁÉ•Á…É•}Éà ¤í…ÍÍ•ÉÐ¡…±±Ìôõ‰•™½É”¬Ä¤ì(ô(Éá}™¥±Ñ•ÈôÄÈíÉá}É•…‘äõ™…±Í”íÁÉ•Á…É•}Éà ¤í…ÍÍ•ÉÐ¡±…ÍÑ}µ½‘”ôôÄ¤ì)ô(œœœ¤((€€€‘•˜Ñ•ÍÑ}ÌÉ}ÌÍ}ÌÌÅ}ÁÉ½‘ÕÑ¥½¹}Á…ÉÍ•ÉÌ¡Í•±˜¤è(€€€€€€€ÍÑÕˆ€ôÈœœœ(¥¹±Õ‘”€ñ…ÍÍ•ÉÐ¹ ø(¥¹±Õ‘”€ñÍÑ‘‰½½°¹ ø)‰½½°Éá}É•…±¥‰É…Ñ¥½¹}ÍÑ…±”¡Ù½¥¤ìÉ•ÑÕÉ¸™…±Í”ìô)Ù½¥Éá}É•…±¥‰É…Ñ”¡Õ¹Í¥¹•µ¡è¤íô(¥¹±Õ‘”€ñÍÑ‘‰½½°¹ ø(¥¹±Õ‘”€ñÍÑ‘¥¹Ð¹ ø(¥¹±Õ‘”€ñ¥¹ÑÑåÁ•Ì¹ ø(¥¹±Õ‘”€ñÍÑ‘…Éœ¹ ø(¥¹±Õ‘”€ñÍÑ‘¥¼¹ ø(¥¹±Õ‘”€ñÍÑÉ¥¹œ¹ ø(¥¹±Õ‘”€‰Éá}ÑÕ¹¥¹œ¹ ˆ(¥¹±Õ‘”€‰Éá}‰…¹‘Ý¥‘Ñ ¹ ˆ(‘•™¥¹”LÉ}IE}5%8Ia}IE}5%8(‘•™¥¹”LÉ}IE}5`Ia}IE}5`(‘•™¥¹”LÍ}IE}5%8Ia}IE}5%8(‘•™¥¹”LÍ}IE}5`Ia}IE}5`(‘•™¥¹”%E}]=IL€ÄØÌàÁÔ(‘•™¥¹”	UIMQ}MI%1}UIP€Ä(‘•™¥¹”Ia}%8€À(‘•™¥¹”I}I¡È¤€ÁÔ(‘•™¥¹”I}]I%Q¡È±Ø¤€ ¡Ù½¥¤¡Ø¤¤)ÍÑ…Ñ¥ŒÕ¹Í¥¹•…¥¹}¥¹¥Ð°…¥¹}Ñ¡É•Í¡½±ì)ÍÑ…Ñ¥ŒÙ½¥Á¡å}Í•Ñ}Ñá±­}•¸¡Õ¹Í¥¹•½¸¤íô)ÍÑ…Ñ¥ŒÙ½¥‰ÕÉÍÑ}…¥¹}µ¥ÉÉ½È¡¥¹Ð…¥¸¤íô)ÍÑ…Ñ¥ŒÕ¹Í¥¹•™É•ÅÕ•¹å}µ¡è±…¥¹}µ…àôÜÈ±…¥¹}½‘”ì)ÍÑ…Ñ¥Œ‰½½°Éá}É•…‘ä±¡…É‘Ý…É•}…Œì)ÍÑ…Ñ¥Œ¥¹ÐÉá}™¥±Ñ•Èì)ÍÑ…Ñ¥Œ¡…ÈÉ•ÍÁ½¹Í•lÈÔÙtì(‘•™¥¹”ÍÁ•ÑÉÕµ}…ÅÕ¥É”9U10)ÍÑ…Ñ¥Œ‰½½°ÌÌÅ}ÍÁ•ÑÉÕµ}½µµ…¹¡½¹ÍÐ¡…È€©Ì¥íÉ•ÑÕÉ¸™…±Í”íô)ÍÑ…Ñ¥Œ‰½½°ÍÁ•ÑÉÕµ}½µµ…¹¡½¹ÍÐ¡…È€©Ì±Õ¹Í¥¹•˜±Ù½¥€©…ÅÕ¥É”¥íÉ•ÑÕÉ¸™…±Í”íô)ÍÑ…Ñ¥Œ‰½½°É¥¹}Ñ•ÍÐ¡½¹ÍÐ¡…È€©Ì¥íÉ•ÑÕÉ¸™…±Í”íô)ÍÑ…Ñ¥ŒÙ½¥É•Á±ä¡½¹ÍÐ¡…È€©™µÐ°¸¸¸¥íÙ…}±¥ÍÐ„íÙ…}ÍÑ…ÉÐ¡„±™µÐ¤íÙÍ¹ÁÉ¥¹Ñ˜¡É•ÍÁ½¹Í”±Í¥é•½˜¡É•ÍÁ½¹Í”¤±™µÐ±„¤íÙ…}•¹¡„¤íô)ÍÑ…Ñ¥Œ¥¹Ð‰ÕÉÍÑ}Í•É¥…±}Á½ÉÐ¡Ù½¥¥íÉ•ÑÕÉ¸€Äíô)ÍÑ…Ñ¥ŒÕ¹Í¥¹•‰ÕÉÍÑ}Í•É¥…±}‰…Õ¡Ù½¥¥íÉ•ÑÕÉ¸€ÈÀÀÀÀÀÀíô)ÍÑ…Ñ¥Œ‰½½°…¥¹}½µµ…¹¡½¹ÍÐ¡…È€©Ì¥íÉ•ÑÕÉ¸™…±Í”íô)ÍÑ…Ñ¥Œ‰½½°É¥¹}½µµ…¹¡½¹ÍÐ¡…È€©Ì¥íÉ•ÑÕÉ¸™…±Í”íô)ÍÑ…Ñ¥Œ‰½½°‰ÕÉÍÑ}Ù•ÉÍ¥½¹}½µµ…¹¡½¹ÍÐ¡…È€©Ì¤ìÉ•ÑÕÉ¸™…±Í”ìô)ÍÑ…Ñ¥Œ‰½½°‰ÕÉÍÑ}Á¥½}½µµ…¹¡½¹ÍÐ¡…È€©Ì¥íÉ•ÑÕÉ¸™…±Í”íô)ÍÑ…Ñ¥Œ‰½½°±¥µ¥ÑÍ}½µµ…¹¡½¹ÍÐ¡…È€©Ì¥íÉ•ÑÕÉ¸™…±Í”íô)ÍÑ…Ñ¥Œ‰½½°…ÁÑÕÉ”¡Õ¹Í¥¹•¸±Õ¹Í¥¹•±Õ¹Í¥¹•˜¥íÉ•ÑÕÉ¸ÑÉÕ”íô)ÍÑ…Ñ¥Œ‰½½°…ÁÑÕÉ•}É…Ñ”¡Õ¹Í¥¹•¸±Õ¹Í¥¹•±Õ¹Í¥¹•˜¥íÉ•ÑÕÉ¸ÑÉÕ”íô)ÍÑ…Ñ¥ŒÙ½¥ÁÉ•Á…É•}Éà¡Ù½¥¥íÉá}É•…‘äõÑÉÕ”íô(¥¹±Õ‘”€‰‰ÕÉÍÑ}Á¡…Í”¹ ˆ(¥¹±Õ‘”€‰Éá}ÑÕ¹¥¹œ¹ ˆ)ÍÑ…Ñ¥Œ‰½½°™É•ÅÕ•¹å}Ù…±¥¡Õ¹Í¥¹•´¥íÉ•ÑÕÉ¸´øõIa}IE}5%8€˜˜´ðõIa}IE}5`íô)ÍÑ…Ñ¥ŒÙ½¥…ÁÁ±å}…¥¸¡Ù½¥¥íô)ÍÑ…Ñ¥ŒÙ½¥ÌÌÅ}ÑÕ¹”¡Õ¹Í¥¹•˜¥í…ÍÍ•ÉÐ¡™É•ÅÕ•¹å}µ¡èôõ˜¤íô)ÍÑ…Ñ¥ŒÙ½¥ÙQ…Í­•±…ä¡Õ¹Í¥¹•Ð¥íô)ÍÑ…Ñ¥ŒÕ¹Í¥¹•É½µ}¡¥Á}¤É}É•…‘I•œ¡Õ¹Í¥¹•„±Õ¹Í¥¹•ˆ±Õ¹Í¥¹•Œ¥íÉ•ÑÕÉ¸€Àíô)ÍÑ…Ñ¥ŒÕ¹Í¥¹•Á¡å}¤É}É•…‘I•œ¡Õ¹Í¥¹•„±Õ¹Í¥¹•ˆ±Õ¹Í¥¹•Œ¥íÉ•ÑÕÉ¸€Àíô(œœœ(€€€€€€€™½ÈÑ…É•Ð¥¸l•ÍÀÌÉÌÈœ°•ÍÀÌÉÌÌœ°•ÍÀÌÉÌÌÄtè(€€€€€€€€€€€Ý¥Ñ Í•±˜¹ÍÕ‰Q•ÍÐ¡Ñ…É•ÐõÑ…É•Ð¤è(€€€€€€€€€€€€€€€Ñ…É•Ñ}‘¥Èõ5%8¼Ñ…É•ÑÌœ½Ñ…É•Ð(€€€€€€€€€€€€€€€¥˜Ñ…É•Ðôô•ÍÀÌÉÌÌÄœè(€€€€€€€€€€€€€€€€€€€Ñ…É•Ñ}‘¥È€¼ô€‰ÕÉÍÐœ(€€€€€€€€€€€€€€€Í½ÕÉ”ô¡Ñ…É•Ñ}‘¥È¼É••¥Ù•È¹Œœ¤¹É•…‘}Ñ•áÐ ¤(€€€€€€€€€€€€€€€¹…µ”ô½µµ…¹œ¥˜Ñ…É•Ðôô•ÍÀÌÉÌÌÄœ•±Í”€¡…¹‘±•}½µµ…¹œ(€€€€€€€€€€€€€€€ÍÑ…ÉÐõÍ½ÕÉ”¹™¥¹ œ‘•™¥¹”	UIMQ}%œ¤(€€€€€€€€€€€€€€€¥˜ÍÑ…ÉÐðÀèÍÑ…ÉÐõÍ½ÕÉ”¹¥¹‘•à ÍÑ…Ñ¥ŒÙ½¥€œ­¹…µ”¬œ œ¤(€€€€€€€€€€€€€€€¡…¹‘±•ÈõÍ½ÕÉ•mÍÑ…ÉÐéÍ½ÕÉ”¹¥¹‘•à Ù½¥…ÁÁ}µ…¥¸ œ¥t(€€€€€€€€€€€€€€€Í•±˜¹½µÁ¥±•}ÉÕ¸¡˜œ‘•™¥¹”=9%}%}QIQ}íÑ…É•Ð¹ÕÁÁ•È ¥ô€Åq¸œ­ÍÑÕˆ­¡…¹‘±•È­Èœœœ)ÍÑ…Ñ¥ŒÙ½¥Í•¹¡½¹ÍÐ¡…È€©Ì¥í¡…È±¥¹•lÄÈátíÍ¹ÁÉ¥¹Ñ˜¡±¥¹”±Í¥é•½˜¡±¥¹”¤°ˆ•Ìˆ±Ì¤í!91H¡±¥¹”¤íô)¥¹Ðµ…¥¸¡Ù½¥¥ì(Í•¹ ‰ALˆ¤í…ÍÍ•ÉÐ¡ÍÑÉÍÑÈ¡É•ÍÁ½¹Í”°‰QU9aPˆ¤¤ì(¥˜=9%}%}QIQ}M@ÌÉLÌÄ(…ÍÍ•ÉÐ¡ÍÑÉÍÑÈ¡É•ÍÁ½¹Í”°ˆMA€ˆ¤€˜˜ÍÑÉÍÑÈ¡É•ÍÁ½¹Í”°ˆMA8€ˆ¤€˜˜ÍÑÉÍÑÈ¡É•ÍÁ½¹Í”°ˆMAAL€ˆ¤¤ì(•¹‘¥˜(Í•¹ ‰I9üˆ¤í…ÍÍ•ÉÐ …ÍÑÉµÀ¡É•ÍÁ½¹Í”°‰I9€ÄÀÀ€ØÀÀÀ€Åq¸ˆ¤¤ì(™½È¡Õ¹Í¥¹•˜ôÄÀÀí˜ðôØÀÀÀí˜¬¬¥ì(€¡…Èµ‘lÐÁtíÍ¹ÁÉ¥¹Ñ˜¡µ±Í¥é•½˜¡µ¤°‰ID€•Ôˆ±˜¤íÍ•¹¡µ¤ì(€…ÍÍ•ÉÐ …ÍÑÉµÀ¡É•ÍÁ½¹Í”°‰=-q¸ˆ¤€˜˜™É•ÅÕ•¹å}µ¡èôõ˜¤ì(ô(½¹ÍÐ¡…È€©¥¹Ù…±¥‘mtõì‰ID€ääˆ°‰ID€ØÀÀÄˆ°‰ID€ÈØÄÈ¸Ôˆ°‰ID€´Äˆ°‰ID€ÈØÄÈ©Õ¹¬‰ôì(™½È¡Õ¹Í¥¹•¨ôÀí¨ñÍ¥é•½˜¡¥¹Ù…±¥¤½Í¥é•½˜¡¥¹Ù…±¥‘lÁt¤í¨¬¬¥íÍ•¹¡¥¹Ù…±¥‘m©t¤í…ÍÍ•ÉÐ …ÍÑÉµÀ¡É•ÍÁ½¹Í”°‰IH½µµ…¹‘q¸ˆ¤¤íô)ô(œœœ¹É•Á±…” !91Hœ±¹…µ”¤¤(

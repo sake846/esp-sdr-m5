@@ -18,15 +18,26 @@ This fork adapts [ESPARGOS/esp-sdr](https://github.com/ESPARGOS/esp-sdr) for the
 ## Get started
 
 1. Find your device and hardware test status in the table below.
-2. Prepare Git, Python and the pinned ESP-IDF environment using the [build setup guide](docs/build-setup.md).
-3. Follow the matching device guide for its build command, controls and hardware-specific notes.
+2. Install a matching release profile with the Web Flasher below, or prepare Git, Python and the pinned ESP-IDF environment using the [build setup guide](docs/build-setup.md) to build locally.
+3. Follow the matching device guide for its controls, hardware-specific notes and local build commands.
 
-The required ESP-IDF revision for each profile is listed in [firmware-targets.json](firmware-targets.json). The device guides contain the commands and operational details for that profile.
+For local builds, the required ESP-IDF revision for each profile is listed in [firmware-targets.json](firmware-targets.json). The device guides contain the commands and operational details for that profile.
 
 Standalone profiles start at 2440 MHz with a 10 MHz tuning step, 80 MHz span,
 1024-point FFT and 16-spectrum averaging. M5Stack profiles also start with
 software AGC. See the [M5Stack guide](docs/m5stack.md#standalone-operation)
 for the shared menu and display settings.
+
+## Flash with the Web Flasher
+
+Use the [ESP-SDR Web Flasher](https://espargos.net/espsdr/app/flash.html) in a desktop browser with Web Serial or WebUSB support. It downloads and writes the selected firmware profile, so you do not need to build the firmware first.
+
+1. Connect the device to your computer with a USB data cable. Close any serial monitor or other app that is using the device's port.
+2. Open the installer and click **Connect via WebSerial**. Select the device's serial port; the installer detects the chip and suggests a matching profile.
+3. Choose the profile for your board, then click **Install ESP-SDR firmware**.
+4. If the connection fails, hold the board's **BOOT** button while connecting, then try again. Some boards have different bootloader steps; check the matching device guide.
+
+Installing replaces the existing firmware and partition table. If your board profile is not listed, or you need a development build, use the local build and flash commands in its device guide.
 
 ## Supported devices
 
@@ -85,7 +96,7 @@ The [documentation index](docs/README.md) groups device guides, build setup, rec
 
 The radio capture mechanism and original ESP-SDR firmware come from [ESPARGOS/esp-sdr](https://github.com/ESPARGOS/esp-sdr). This fork focuses on standalone displays and controls for M5Stack, LILYGO and ATS-mini devices. See the [upstream repository](https://github.com/ESPARGOS/esp-sdr) and [project overview](https://espargos.net/espsdr/).
 
-Thanks to the upstream contributors, including [Florian Euchner](https://github.com/Jeija), [Zoltan Doczi](https://github.com/zodoczi) and [14sea](https://github.com/14sea), and to [h0m3us3r](https://github.com/h0m3us3r/eSpDR) for the 5/6 LO investigation that informed lower-frequency tuning.
+Thanks to the upstream contributors, including [Florian Euchner](https://github.com/Jeija), [Zoltan Doczi](https://github.com/zodoczi), [14sea](https://github.com/14sea), [LakerNetman](https://github.com/LakerNetman) and [Zou Mao](https://github.com/iamzoumao), and to [h0m3us3r](https://github.com/h0m3us3r/eSpDR) for the 5/6 LO investigation that informed lower-frequency tuning.
 
 ## License
 
